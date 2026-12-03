@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { fetchDocumentPreview, getDocumentDownloadUrl } from '../api'
+import PdfViewer from './PdfViewer.vue'
 
 const props = defineProps({
   document: {
@@ -346,12 +347,12 @@ onBeforeUnmount(() => {
             Trình chiếu PDF — dùng thanh điều hướng trang của trình xem để chuyển slide.
           </div>
           <div class="pdf-viewer-wrap">
-            <iframe
-              :key="`${document.id}-${pdfViewerSrc}`"
-              :src="pdfViewerSrc"
-              class="pdf-viewer"
-              title="Xem trước PDF"
-            ></iframe>
+            <PdfViewer
+              :key="`${document.id}-${preview.content_url}`"
+              :src="preview.content_url"
+              :search-query="highlightQuery"
+              :match-page="preview.match_page || 0"
+            />
           </div>
         </template>
 

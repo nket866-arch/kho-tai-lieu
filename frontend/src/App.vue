@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   createFolder,
   deleteDocument,
@@ -44,6 +44,62 @@ const createFolderError = ref('')
 const desktopSidebarOpen = ref(true)
 const mobileSidebarOpen = ref(false)
 const uploadPanelRef = ref(null)
+
+const savedWidth = Number(localStorage.getItem('kho_preview_width'))
+const previewWidth = ref(
+  Number.isFinite(savedWidth) && savedWidth >= 300 && savedWidth <= 900
+    ? savedWidth
+    : 380
+)
+const isResizingPreview = ref(false)
+
+const rightColumnStyle = computed(() => ({
+  '--preview-width': `${previewWidth.value}px`
+}))
+
+function startResizePreview(event) {
+  if (window.innerWidth < 1120) return
+  event.preventDefault()
+  isResizingPreview.value = true
+  document.body.style.cursor = 'col-resize'
+  document.body.style.userSelect = 'none'
+
+  const onMove = (moveEvent) => {
+    const clientX =
+      moveEvent.touches && moveEvent.touches.length > 0
+        ? moveEvent.touches[0].clientX
+        : moveEvent.clientX
+    const maxW = Math.max(420, window.innerWidth - 360)
+    const nextWidth = Math.min(maxW, Math.max(300, window.innerWidth - clientX))
+    previewWidth.value = Math.round(nextWidth)
+  }
+
+  const onUp = () => {
+    isResizingPreview.value = false
+    document.body.style.cursor = ''
+    document.body.style.userSelect = ''
+    localStorage.setItem('kho_preview_width', String(previewWidth.value))
+    window.removeEventListener('mousemove', onMove)
+    window.removeEventListener('mouseup', onUp)
+    window.removeEventListener('touchmove', onMove)
+    window.removeEventListener('touchend', onUp)
+  }
+
+  window.addEventListener('mousemove', onMove)
+  window.addEventListener('mouseup', onUp)
+  window.addEventListener('touchmove', onMove, { passive: true })
+  window.addEventListener('touchend', onUp)
+}
+
+function resetPreviewWidth() {
+  previewWidth.value = 380
+  localStorage.setItem('kho_preview_width', '380')
+}
+
+onBeforeUnmount(() => {
+  document.body.style.cursor = ''
+  document.body.style.userSelect = ''
+})
 
 function toggleSidebar() {
   if (window.innerWidth < 1000) {
@@ -352,7 +408,8 @@ onMounted(() => {
       class="workspace-body"
       :class="{
         'has-preview': selectedDocument !== null,
-        'sidebar-collapsed': !desktopSidebarOpen
+        'sidebar-collapsed': !desktopSidebarOpen,
+        'is-resizing': isResizingPreview
       }"
     >
       <div
@@ -523,7 +580,23 @@ onMounted(() => {
         @click="closePreview"
       ></div>
 
-      <aside v-if="selectedDocument !== null" class="right-column">
+      <div
+        v-if="selectedDocument !== null"
+        class="preview-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Kéo để thay đổi chiều rộng khung xem trước"
+        title="Kéo để thay đổi chiều rộng (nhấp đúp để đặt lại)"
+        @mousedown="startResizePreview"
+        @touchstart="startResizePreview"
+        @dblclick="resetPreviewWidth"
+      ></div>
+
+      <aside
+        v-if="selectedDocument !== null"
+        class="right-column"
+        :style="rightColumnStyle"
+      >
         <PreviewPane
           :document="selectedDocument"
           :folder-name="selectedDocFolderName"

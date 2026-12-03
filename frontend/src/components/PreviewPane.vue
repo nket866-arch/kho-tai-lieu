@@ -92,6 +92,7 @@ const editMode = ref('text') // 'text' | 'html'
 const editContent = ref('')
 const editError = ref('')
 const richEditorRef = ref(null)
+const previewRevision = ref(0)
 
 const editableTypes = new Set([
   'DOCX', 'TXT', 'MD', 'JSON', 'XML', 'CSV', 'TSV', 'LOG',
@@ -150,6 +151,7 @@ async function saveEdit() {
         ? richEditorRef.value.innerHTML
         : editContent.value
     const updatedDoc = await saveDocumentContent(props.document.id, payloadContent)
+    previewRevision.value++
     editing.value = false
     emit('document-updated', updatedDoc)
     await loadPreview(updatedDoc)
@@ -163,10 +165,8 @@ async function saveEdit() {
 const pdfViewerSrc = computed(() => {
   if (!preview.value || preview.value.mode !== 'pdf') return ''
   const base = preview.value.content_url
-  if (preview.value.match_page && preview.value.match_page > 0) {
-    return `${base}#page=${preview.value.match_page}`
-  }
-  return base
+  const sep = base.includes('?') ? '&' : '?'
+  return `${base}${sep}v=${previewRevision.value}`
 })
 
 function scrollToFirstMatch() {
@@ -487,8 +487,8 @@ onBeforeUnmount(() => {
           </div>
           <div class="pdf-viewer-wrap">
             <PdfViewer
-              :key="`${document.id}-${preview.content_url}`"
-              :src="preview.content_url"
+              :key="`${document.id}-${pdfViewerSrc}`"
+              :src="pdfViewerSrc"
               :search-query="highlightQuery"
               :match-page="preview.match_page || 0"
               @clear-search="emit('clear-search')"

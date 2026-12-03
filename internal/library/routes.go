@@ -508,6 +508,7 @@ func servePreviewPDF(w http.ResponseWriter, r *http.Request, store Store, conver
 	}
 
 	w.Header().Set("Content-Type", "application/pdf")
+	w.Header().Set("Cache-Control", "no-store, must-revalidate")
 	w.Header().Set(
 		"Content-Disposition",
 		fmt.Sprintf("inline; filename=%q; filename*=UTF-8''%s.pdf", doc.DisplayName+".pdf", url.PathEscape(doc.DisplayName)),

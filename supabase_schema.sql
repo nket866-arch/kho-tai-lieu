@@ -20,3 +20,7 @@ create table if not exists public.documents (
 insert into storage.buckets (id, name, public)
 values ('uploads', 'uploads', false)
 on conflict (id) do nothing;
+
+grant usage on schema public to service_role;
+grant all privileges on table public.folders to service_role;
+grant all privileges on table public.documents to service_role;

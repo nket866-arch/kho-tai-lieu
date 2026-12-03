@@ -2022,15 +2022,16 @@ body {
 }
 
 .pdfjs-match-mark {
-  background: rgba(250, 204, 21, 0.45);
+  background: rgba(250, 204, 21, 0.42);
   color: transparent;
   border-radius: 2px;
-  box-shadow: 0 0 0 2px rgba(250, 204, 21, 0.35);
+  padding: 0;
+  margin: 0;
 }
 
 .pdfjs-match-mark.is-active {
-  background: rgba(249, 115, 22, 0.55);
-  box-shadow: 0 0 0 3px rgba(249, 115, 22, 0.45);
+  background: rgba(249, 115, 22, 0.42);
+  outline: 1px solid rgba(234, 88, 12, 0.75);
 }
 
 .pdfjs-error {

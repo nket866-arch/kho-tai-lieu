@@ -351,6 +351,7 @@ async function renderAllPages(pdfDoc) {
       pageBox.style.width = `${Math.floor(viewport.width)}px`
       pageBox.style.height = `${Math.floor(viewport.height)}px`
       pageBox.style.setProperty('--scale-factor', String(viewport.scale))
+      pageBox.style.setProperty('--total-scale-factor', String(viewport.scale))
 
       const canvas = document.createElement('canvas')
       canvas.className = 'pdfjs-canvas'

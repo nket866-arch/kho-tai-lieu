@@ -1104,8 +1104,10 @@ body {
   display: flex;
   flex-direction: column;
   height: 100%;
-  padding: 16px 18px;
-  gap: 12px;
+  min-height: 0;
+  overflow: hidden;
+  padding: 10px 14px;
+  gap: 8px;
   min-width: 0;
 }
 
@@ -2061,4 +2063,59 @@ body {
   background: #fef2f2;
   border: 1px solid #fecaca;
   border-radius: 8px;
+}
+
+/* Compact metadata summary bar in PreviewPane */
+.meta-summary-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: #ffffff;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.meta-summary-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.btn-meta-toggle {
+  flex-shrink: 0;
+  border: none;
+  background: transparent;
+  color: var(--primary, #0f766e);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+
+.btn-meta-toggle:hover {
+  background: #f1f5f9;
+}
+
+.preview-pane .preview-hint {
+  padding: 6px 10px;
+  font-size: 12.5px;
+  flex-shrink: 0;
+}
+
+.preview-pane .preview-footer-actions {
+  margin-top: 0;
+  flex-shrink: 0;
+}
+
+.preview-pane .preview-footer-actions .btn-primary-link,
+.preview-pane .preview-footer-actions .btn-danger-outline {
+  padding: 7px 12px;
+  font-size: 0.85rem;
 }

@@ -84,6 +84,7 @@ function formatDate(isoString) {
 }
 
 const previewShellRef = ref(null)
+const showDetails = ref(false)
 
 const pdfViewerSrc = computed(() => {
   if (!preview.value || preview.value.mode !== 'pdf') return ''
@@ -529,7 +530,20 @@ onBeforeUnmount(() => {
         </div>
       </template>
 
-      <dl class="meta-grid">
+      <div class="meta-summary-bar">
+        <span class="meta-summary-text" :title="`${folderName} · ${formatSize(document.size_bytes)} · ${formatDate(document.created_at)}`">
+          {{ folderName }} · {{ formatSize(document.size_bytes) }} · {{ formatDate(document.created_at) }}
+        </span>
+        <button
+          type="button"
+          class="btn-meta-toggle"
+          @click="showDetails = !showDetails"
+        >
+          {{ showDetails ? 'Ẩn chi tiết ▴' : 'Chi tiết ▾' }}
+        </button>
+      </div>
+
+      <dl v-if="showDetails" class="meta-grid">
         <dt>Thư mục</dt>
         <dd>{{ folderName }}</dd>
         <dt>Dung lượng</dt>

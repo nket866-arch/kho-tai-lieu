@@ -517,12 +517,31 @@ func findPDFMatchPage(pdfPath string, fallbackText string, query string) (matchP
 		}
 	}
 
-	// 2. Fallback: đếm số trang PDF và ước lượng vị trí trang theo chỉ số từ khóa trong văn bản.
-	if data, err := os.ReadFile(pdfPath); err == nil {
-		if len(data) > 16<<20 {
-			data = data[:16<<20]
+	// 2. Dùng thư viện thuần Go (ledongthuc/pdf) để tìm chính xác từng trang khi không có pdftotext.
+	if pages, total := extractPDFPagesWithGo(pdfPath); total > 0 {
+		totalPages = total
+		hasText := false
+		for i, pageText := range pages {
+			if strings.TrimSpace(pageText) != "" {
+				hasText = true
+			}
+			if containsFold(pageText, q) {
+				return i + 1, totalPages
+			}
 		}
-		totalPages = len(pdfPageTypeRe.FindAllIndex(data, -1))
+		if hasText {
+			return 0, totalPages
+		}
+	}
+
+	// 3. Fallback: đếm số trang PDF và ước lượng vị trí trang theo chỉ số từ khóa trong văn bản.
+	if totalPages <= 0 {
+		if data, err := os.ReadFile(pdfPath); err == nil {
+			if len(data) > 16<<20 {
+				data = data[:16<<20]
+			}
+			totalPages = len(pdfPageTypeRe.FindAllIndex(data, -1))
+		}
 	}
 	if totalPages <= 0 {
 		totalPages = 1

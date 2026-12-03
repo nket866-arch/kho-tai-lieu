@@ -3,7 +3,9 @@ package library
 import (
 	"archive/zip"
 	"bytes"
+	"compress/zlib"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -394,4 +396,76 @@ func doMultipartUpload(t *testing.T, handler http.Handler, folderID, filename st
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	return rec
+}
+
+func TestExtractAndFindFlatePDF(t *testing.T) {
+	pdfBytes := buildFlatePDF(t, []string{
+		"BT /F1 12 Tf 72 720 Td (Introduction chapter) Tj ET",
+		"BT /F1 12 Tf 72 720 Td (Target keyword alpha) Tj ET",
+	})
+	pdfPath := filepath.Join(t.TempDir(), "flate.pdf")
+	if err := os.WriteFile(pdfPath, pdfBytes, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	extracted := ExtractDocumentText(pdfPath, "PDF")
+	if !strings.Contains(extracted, "Target keyword alpha") {
+		t.Fatalf("expected FlateDecode PDF text to contain 'Target keyword alpha', got %q", extracted)
+	}
+
+	page, total := findPDFMatchPage(pdfPath, extracted, "keyword alpha")
+	if total != 2 || page != 2 {
+		t.Fatalf("expected match on page 2 of 2, got page=%d total=%d", page, total)
+	}
+}
+
+func buildFlatePDF(t *testing.T, pageStreams []string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.4\n")
+
+	offsets := make([]int, 0, 4+len(pageStreams)*2)
+	addObj := func(id int, body string) {
+		offsets = append(offsets, buf.Len())
+		fmt.Fprintf(&buf, "%d 0 obj\n%s\nendobj\n", id, body)
+	}
+
+	// 1: Catalog, 2: Pages, 3: Font
+	kids := make([]string, 0, len(pageStreams))
+	for i := range pageStreams {
+		pageObjID := 4 + i*2
+		kids = append(kids, fmt.Sprintf("%d 0 R", pageObjID))
+	}
+	addObj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+	addObj(2, fmt.Sprintf("<< /Type /Pages /Kids [%s] /Count %d >>", strings.Join(kids, " "), len(pageStreams)))
+	addObj(3, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+
+	for i, streamContent := range pageStreams {
+		pageObjID := 4 + i*2
+		contentObjID := pageObjID + 1
+		addObj(pageObjID, fmt.Sprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents %d 0 R >>", contentObjID))
+
+		var zbuf bytes.Buffer
+		zw := zlib.NewWriter(&zbuf)
+		if _, err := io.WriteString(zw, streamContent); err != nil {
+			t.Fatalf("zlib write: %v", err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatalf("zlib close: %v", err)
+		}
+		compressed := zbuf.Bytes()
+
+		offsets = append(offsets, buf.Len())
+		fmt.Fprintf(&buf, "%d 0 obj\n<< /Length %d /Filter /FlateDecode >>\nstream\n", contentObjID, len(compressed))
+		buf.Write(compressed)
+		buf.WriteString("\nendstream\nendobj\n")
+	}
+
+	xrefOffset := buf.Len()
+	fmt.Fprintf(&buf, "xref\n0 %d\n0000000000 65535 f \n", len(offsets)+1)
+	for _, off := range offsets {
+		fmt.Fprintf(&buf, "%010d 00000 n \n", off)
+	}
+	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(offsets)+1, xrefOffset)
+	return buf.Bytes()
 }

@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/ledongthuc/pdf"
 )
 
 const maxIndexedTextBytes = 1 << 20 // 1 MB văn bản trích xuất tối đa mỗi tài liệu
@@ -179,7 +181,7 @@ func extractXMLCharData(zf *zip.File) string {
 var pdfTextLiteralRe = regexp.MustCompile(`\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*(?:Tj|TJ|'|")`)
 
 func extractPDFText(filePath string) string {
-	// Ưu tiên pdftotext (poppler-utils trên Linux/Render hoặc nếu có trên PATH).
+	// 1. Ưu tiên pdftotext (poppler-utils trên Linux/Render hoặc nếu có trên PATH).
 	if pdftotextPath, err := exec.LookPath("pdftotext"); err == nil {
 		cmd := exec.Command(pdftotextPath, "-enc", "UTF-8", "-q", filePath, "-")
 		if out, runErr := cmd.Output(); runErr == nil && len(out) > 0 {
@@ -187,7 +189,15 @@ func extractPDFText(filePath string) string {
 		}
 	}
 
-	// Thử chuyển tạm qua LibreOffice nếu có, hoặc tách chuỗi văn bản cơ bản trong PDF.
+	// 2. Dùng thư viện thuần Go (ledongthuc/pdf) để giải nén FlateDecode và đọc Unicode trên mọi hệ điều hành.
+	if pages, _ := extractPDFPagesWithGo(filePath); len(pages) > 0 {
+		joined := strings.Join(pages, "\n")
+		if strings.TrimSpace(joined) != "" {
+			return joined
+		}
+	}
+
+	// 3. Fallback cuối: tách chuỗi văn bản thô trong PDF (hữu ích cho file PDF đơn giản hoặc thiếu bảng xref).
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return ""
@@ -211,6 +221,43 @@ func extractPDFText(filePath string) string {
 		}
 	}
 	return sb.String()
+}
+
+// extractPDFPagesWithGo trích xuất văn bản từng trang PDF bằng thư viện thuần Go.
+func extractPDFPagesWithGo(filePath string) (pages []string, totalPages int) {
+	defer func() {
+		if recover() != nil {
+			pages = nil
+			totalPages = 0
+		}
+	}()
+
+	f, reader, err := pdf.Open(filePath)
+	if err != nil || reader == nil {
+		return nil, 0
+	}
+	defer f.Close()
+
+	total := reader.NumPage()
+	if total <= 0 {
+		return nil, 0
+	}
+
+	pages = make([]string, 0, total)
+	for i := 1; i <= total; i++ {
+		p := reader.Page(i)
+		if p.V.IsNull() {
+			pages = append(pages, "")
+			continue
+		}
+		txt, pageErr := p.GetPlainText(nil)
+		if pageErr != nil {
+			pages = append(pages, "")
+			continue
+		}
+		pages = append(pages, txt)
+	}
+	return pages, total
 }
 
 func normalizeWhitespace(s string) string {

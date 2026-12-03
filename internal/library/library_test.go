@@ -419,6 +419,68 @@ func TestExtractAndFindFlatePDF(t *testing.T) {
 	}
 }
 
+func TestEditAndSaveDOCXContent(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "edit.sqlite3")
+	uploadsDir := t.TempDir()
+	previewsDir := t.TempDir()
+	db, err := OpenDB(dbPath)
+	if err != nil {
+		t.Fatalf("OpenDB: %v", err)
+	}
+	defer db.Close()
+
+	router := NewRouter(db, uploadsDir, previewsDir, filepath.Join(t.TempDir(), "missing-dist"))
+
+	docxBytes := buildZipBytes(t, map[string]string{
+		"[Content_Types].xml": `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>`,
+		"word/document.xml":   `<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Noi dung ban dau</w:t></w:r></w:p></w:body></w:document>`,
+	})
+	rec := doMultipartUpload(t, router, "", "bai-tap.docx", docxBytes)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload failed (%d): %s", rec.Code, rec.Body.String())
+	}
+	var doc Document
+	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+		t.Fatalf("decode doc: %v", err)
+	}
+
+	// 1. GET /edit
+	editReq := httptest.NewRequest(http.MethodGet, "/api/documents/"+doc.ID+"/edit", nil)
+	editRec := httptest.NewRecorder()
+	router.ServeHTTP(editRec, editReq)
+	if editRec.Code != http.StatusOK {
+		t.Fatalf("GET /edit failed (%d): %s", editRec.Code, editRec.Body.String())
+	}
+	var editResp editContentResponse
+	if err := json.Unmarshal(editRec.Body.Bytes(), &editResp); err != nil {
+		t.Fatalf("decode editResp: %v", err)
+	}
+	if !editResp.Editable || editResp.Mode != "html" || !strings.Contains(editResp.Content, "Noi dung ban dau") {
+		t.Fatalf("unexpected editResp: %+v", editResp)
+	}
+
+	// 2. PUT /content
+	saveRec := doJSONRequest(t, router, http.MethodPut, "/api/documents/"+doc.ID+"/content", `{"content":"<p>Noi dung <strong>da cap nhat</strong></p>"}`)
+	if saveRec.Code != http.StatusOK {
+		t.Fatalf("PUT /content failed (%d): %s", saveRec.Code, saveRec.Body.String())
+	}
+
+	// 3. Search updated keyword
+	searchReq := httptest.NewRequest(http.MethodGet, "/api/documents/search?q=da+cap+nhat", nil)
+	searchRec := httptest.NewRecorder()
+	router.ServeHTTP(searchRec, searchReq)
+	if searchRec.Code != http.StatusOK {
+		t.Fatalf("search failed (%d): %s", searchRec.Code, searchRec.Body.String())
+	}
+	var results []SearchResult
+	if err := json.Unmarshal(searchRec.Body.Bytes(), &results); err != nil {
+		t.Fatalf("decode search: %v", err)
+	}
+	if len(results) != 1 || results[0].Document.ID != doc.ID {
+		t.Fatalf("expected updated document in search results, got %+v", results)
+	}
+}
+
 func buildFlatePDF(t *testing.T, pageStreams []string) []byte {
 	t.Helper()
 	var buf bytes.Buffer

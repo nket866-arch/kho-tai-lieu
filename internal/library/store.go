@@ -13,6 +13,7 @@ type Store interface {
 	SearchDocuments(ctx context.Context, workspaceID string, query string, folderID *string) ([]SearchResult, error)
 	GetDocumentByID(ctx context.Context, workspaceID string, id string) (Document, error)
 	CreateDocument(ctx context.Context, doc Document, localFilePath string) error
+	UpdateDocumentContent(ctx context.Context, workspaceID string, id string, localFilePath string) (Document, error)
 	RenameDocument(ctx context.Context, workspaceID string, id string, newName string) (Document, error)
 	DeleteDocument(ctx context.Context, workspaceID string, id string) error
 

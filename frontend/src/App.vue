@@ -437,6 +437,15 @@ function closePreview() {
   selectedDocument.value = null
 }
 
+function handleDocumentUpdated(updatedDoc) {
+  if (!updatedDoc || !updatedDoc.id) return
+  selectedDocument.value = updatedDoc
+  documents.value = documents.value.map((d) => (d.id === updatedDoc.id ? updatedDoc : d))
+  if (isSearchActive.value) {
+    runSearch(searchQuery.value)
+  }
+}
+
 function toggleCreateFolder() {
   showCreateFolder.value = !showCreateFolder.value
   createFolderError.value = ''
@@ -766,6 +775,7 @@ onMounted(() => {
           @close="closePreview"
           @delete-document="requestDeleteSingle"
           @clear-search="searchQuery = ''"
+          @document-updated="handleDocumentUpdated"
         />
       </aside>
     </div>

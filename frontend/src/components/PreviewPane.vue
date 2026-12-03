@@ -1,6 +1,6 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { fetchDocumentPreview, getDocumentDownloadUrl } from '../api'
+import { fetchDocumentPreview, fetchEditableContent, getDocumentDownloadUrl, saveDocumentContent } from '../api'
 import PdfViewer from './PdfViewer.vue'
 
 const props = defineProps({
@@ -18,7 +18,7 @@ const props = defineProps({
   }
 })
 
-const emit = defineEmits(['close', 'delete-document', 'clear-search'])
+const emit = defineEmits(['close', 'delete-document', 'clear-search', 'document-updated'])
 
 const loading = ref(false)
 const loadingText = ref('Đang tải...')
@@ -85,6 +85,80 @@ function formatDate(isoString) {
 
 const previewShellRef = ref(null)
 const showDetails = ref(false)
+const editing = ref(false)
+const editLoading = ref(false)
+const savingEdit = ref(false)
+const editMode = ref('text') // 'text' | 'html'
+const editContent = ref('')
+const editError = ref('')
+const richEditorRef = ref(null)
+
+const editableTypes = new Set([
+  'DOCX', 'TXT', 'MD', 'JSON', 'XML', 'CSV', 'TSV', 'LOG',
+  'YAML', 'YML', 'INI', 'CONF', 'SQL', 'GO', 'JS', 'TS',
+  'VUE', 'HTML', 'HTM', 'CSS', 'PY', 'SH', 'BAT', 'PS1'
+])
+
+const isEditableType = computed(() =>
+  editableTypes.has((props.document?.file_type || '').toUpperCase())
+)
+
+async function startEditing() {
+  if (!props.document || editLoading.value) return
+  editError.value = ''
+  editLoading.value = true
+  try {
+    const res = await fetchEditableContent(props.document.id)
+    if (!res?.editable) {
+      editError.value = 'Định dạng tài liệu này chưa hỗ trợ chỉnh sửa trực tiếp.'
+      return
+    }
+    editMode.value = res.mode || 'text'
+    editContent.value = res.content || ''
+    editing.value = true
+    if (editMode.value === 'html') {
+      await nextTick()
+      if (richEditorRef.value) {
+        richEditorRef.value.innerHTML = editContent.value
+        richEditorRef.value.focus()
+      }
+    }
+  } catch (err) {
+    editError.value = err?.message || 'Không thể mở trình chỉnh sửa tài liệu.'
+  } finally {
+    editLoading.value = false
+  }
+}
+
+function cancelEditing() {
+  editing.value = false
+  editError.value = ''
+}
+
+function execRichCommand(command, value = null) {
+  document.execCommand(command, false, value)
+  richEditorRef.value?.focus()
+}
+
+async function saveEdit() {
+  if (!props.document || savingEdit.value) return
+  savingEdit.value = true
+  editError.value = ''
+  try {
+    const payloadContent =
+      editMode.value === 'html' && richEditorRef.value
+        ? richEditorRef.value.innerHTML
+        : editContent.value
+    const updatedDoc = await saveDocumentContent(props.document.id, payloadContent)
+    editing.value = false
+    emit('document-updated', updatedDoc)
+    await loadPreview(updatedDoc)
+  } catch (err) {
+    editError.value = err?.message || 'Không thể lưu thay đổi tài liệu.'
+  } finally {
+    savingEdit.value = false
+  }
+}
 
 const pdfViewerSrc = computed(() => {
   if (!preview.value || preview.value.mode !== 'pdf') return ''
@@ -115,6 +189,8 @@ async function loadPreview(doc, sheet = '') {
   const seq = ++requestSeq
 
   loading.value = true
+  editing.value = false
+  editError.value = ''
   loadingText.value = officeTypes.has((doc.file_type || '').toUpperCase())
     ? 'Đang tạo bản xem trước...'
     : 'Đang tải...'
@@ -281,16 +357,45 @@ onBeforeUnmount(() => {
 
     <div ref="previewShellRef" class="preview-shell" :class="{ 'expanded-modal': expanded }">
       <div class="preview-header">
-        <h2>Xem trước</h2>
+        <h2>{{ editing ? 'Chỉnh sửa tài liệu' : 'Xem trước' }}</h2>
         <div class="preview-header-actions">
-          <button
-            v-if="canExpand"
-            type="button"
-            class="btn-expand"
-            @click="expanded = !expanded"
-          >
-            {{ expanded ? 'Thu gọn' : 'Mở rộng' }}
-          </button>
+          <template v-if="editing">
+            <button
+              type="button"
+              class="btn-edit-cancel"
+              :disabled="savingEdit"
+              @click="cancelEditing"
+            >
+              Hủy
+            </button>
+            <button
+              type="button"
+              class="btn-edit-save"
+              :disabled="savingEdit"
+              @click="saveEdit"
+            >
+              {{ savingEdit ? 'Đang lưu...' : 'Lưu' }}
+            </button>
+          </template>
+          <template v-else>
+            <button
+              v-if="isEditableType && !loading"
+              type="button"
+              class="btn-edit-doc"
+              :disabled="editLoading"
+              @click="startEditing"
+            >
+              {{ editLoading ? 'Đang mở...' : 'Chỉnh sửa' }}
+            </button>
+            <button
+              v-if="canExpand"
+              type="button"
+              class="btn-expand"
+              @click="expanded = !expanded"
+            >
+              {{ expanded ? 'Thu gọn' : 'Mở rộng' }}
+            </button>
+          </template>
           <button
             type="button"
             class="btn-close-preview"
@@ -309,8 +414,41 @@ onBeforeUnmount(() => {
         <span class="preview-filename">{{ document.display_name }}</span>
       </div>
 
+      <!-- Inline Document Editor -->
+      <div v-if="editing" class="inline-editor-wrap">
+        <div v-if="editError" class="inline-editor-error">{{ editError }}</div>
+
+        <template v-if="editMode === 'html'">
+          <div class="rich-editor-toolbar">
+            <button type="button" class="rich-tool-btn" title="In đậm" @click="execRichCommand('bold')"><b>B</b></button>
+            <button type="button" class="rich-tool-btn" title="In nghiêng" @click="execRichCommand('italic')"><i>I</i></button>
+            <button type="button" class="rich-tool-btn" title="Gạch chân" @click="execRichCommand('underline')"><u>U</u></button>
+            <span class="rich-tool-sep"></span>
+            <button type="button" class="rich-tool-btn" title="Tiêu đề 1" @click="execRichCommand('formatBlock', 'H1')">H1</button>
+            <button type="button" class="rich-tool-btn" title="Tiêu đề 2" @click="execRichCommand('formatBlock', 'H2')">H2</button>
+            <button type="button" class="rich-tool-btn" title="Đoạn văn" @click="execRichCommand('formatBlock', 'P')">P</button>
+            <span class="rich-tool-sep"></span>
+            <button type="button" class="rich-tool-btn" title="Danh sách gạch đầu dòng" @click="execRichCommand('insertUnorderedList')">• List</button>
+            <button type="button" class="rich-tool-btn" title="Hoàn tác" @click="execRichCommand('undo')">↩</button>
+          </div>
+          <div
+            ref="richEditorRef"
+            class="rich-editor-surface"
+            contenteditable="true"
+            spellcheck="false"
+          ></div>
+        </template>
+
+        <textarea
+          v-else
+          v-model="editContent"
+          class="plain-editor-textarea"
+          spellcheck="false"
+        ></textarea>
+      </div>
+
       <!-- Loading -->
-      <div v-if="loading" class="preview-status-card">
+      <div v-else-if="loading" class="preview-status-card">
         <div class="spinner" aria-hidden="true"></div>
         <span>{{ loadingText }}</span>
       </div>

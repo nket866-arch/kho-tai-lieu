@@ -134,6 +134,20 @@ export function fetchDocumentPreview(documentId, { sheet = '', query = '', signa
   })
 }
 
+export function fetchEditableContent(documentId, { signal } = {}) {
+  return requestJSON(`/api/documents/${encodeURIComponent(documentId)}/edit`, { signal })
+}
+
+export function saveDocumentContent(documentId, content) {
+  return requestJSON(`/api/documents/${encodeURIComponent(documentId)}/content`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ content })
+  })
+}
+
 export function uploadDocument(file, folderId = null, onProgress = null) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()

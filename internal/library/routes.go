@@ -168,6 +168,14 @@ func NewRouterWithStore(store Store, previewsDir string, frontendDistDir string)
 		serveDocumentFile(w, r, store, extractWorkspaceID(r), true)
 	})
 
+	mux.HandleFunc("GET /api/documents/{id}/edit", func(w http.ResponseWriter, r *http.Request) {
+		handleGetEditableContent(w, r, store, extractWorkspaceID(r))
+	})
+
+	mux.HandleFunc("PUT /api/documents/{id}/content", func(w http.ResponseWriter, r *http.Request) {
+		handleSaveDocumentContent(w, r, store, converter, extractWorkspaceID(r))
+	})
+
 	mux.HandleFunc("PATCH /api/documents/{id}", func(w http.ResponseWriter, r *http.Request) {
 		ws := extractWorkspaceID(r)
 		id := strings.TrimSpace(r.PathValue("id"))

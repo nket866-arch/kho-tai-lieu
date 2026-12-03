@@ -377,6 +377,67 @@ func (s *SupabaseStore) CreateDocument(ctx context.Context, doc Document, localF
 	return nil
 }
 
+func (s *SupabaseStore) UpdateDocumentContent(ctx context.Context, workspaceID string, id string, localFilePath string) (Document, error) {
+	doc, err := s.GetDocumentByID(ctx, workspaceID, id)
+	if err != nil {
+		return Document{}, err
+	}
+	info, err := os.Stat(localFilePath)
+	if err != nil {
+		return Document{}, err
+	}
+	extracted := ExtractDocumentText(localFilePath, doc.FileType)
+	if extracted == "" {
+		extracted = " "
+	}
+
+	f, err := os.Open(localFilePath)
+	if err != nil {
+		return Document{}, err
+	}
+	defer func() {
+		_ = f.Close()
+		_ = os.Remove(localFilePath)
+	}()
+
+	objectPath := fmt.Sprintf("/storage/v1/object/%s/%s", url.PathEscape(s.bucket), url.PathEscape(filepath.Base(doc.StorageKey)))
+	uploadReq, err := s.newRequest(ctx, http.MethodPost, objectPath, f, ContentTypeForFileType(doc.FileType))
+	if err != nil {
+		return Document{}, err
+	}
+	uploadReq.Header.Set("x-upsert", "true")
+	uploadResp, err := s.client.Do(uploadReq)
+	if err != nil {
+		return Document{}, err
+	}
+	_ = uploadResp.Body.Close()
+	if uploadResp.StatusCode >= 400 {
+		return Document{}, fmt.Errorf("supabase storage upload status %d", uploadResp.StatusCode)
+	}
+
+	payload, _ := json.Marshal(map[string]any{
+		"size_bytes":   info.Size(),
+		"content_text": extracted,
+	})
+	patchPath := "/rest/v1/documents?id=eq." + url.QueryEscape(id) + "&workspace_id=eq." + url.QueryEscape(workspaceID)
+	patchReq, err := s.newRequest(ctx, http.MethodPatch, patchPath, bytes.NewReader(payload), "application/json")
+	if err != nil {
+		return Document{}, err
+	}
+	patchResp, err := s.client.Do(patchReq)
+	if err != nil {
+		return Document{}, err
+	}
+	_ = patchResp.Body.Close()
+	if patchResp.StatusCode >= 400 {
+		return Document{}, fmt.Errorf("supabase metadata update status %d", patchResp.StatusCode)
+	}
+
+	doc.SizeBytes = info.Size()
+	doc.ContentText = extracted
+	return doc, nil
+}
+
 func (s *SupabaseStore) RenameDocument(ctx context.Context, workspaceID string, id string, newName string) (Document, error) {
 	trimmedID := strings.TrimSpace(id)
 	if trimmedID == "" {

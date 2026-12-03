@@ -70,6 +70,35 @@ func (s *LocalStore) CreateDocument(ctx context.Context, doc Document, localFile
 	return nil
 }
 
+func (s *LocalStore) UpdateDocumentContent(ctx context.Context, workspaceID string, id string, localFilePath string) (Document, error) {
+	doc, err := GetDocumentByID(ctx, s.db, workspaceID, id)
+	if err != nil {
+		return Document{}, err
+	}
+	info, err := os.Stat(localFilePath)
+	if err != nil {
+		return Document{}, err
+	}
+	targetPath := filepath.Join(s.uploadsDir, filepath.Base(doc.StorageKey))
+	if localFilePath != targetPath {
+		if err := copyFile(localFilePath, targetPath); err != nil {
+			return Document{}, err
+		}
+		_ = os.Remove(localFilePath)
+	}
+
+	extracted := ExtractDocumentText(targetPath, doc.FileType)
+	if extracted == "" {
+		extracted = " "
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE documents SET size_bytes = ?, content_text = ? WHERE id = ? AND workspace_id = ?`, info.Size(), extracted, id, workspaceID); err != nil {
+		return Document{}, err
+	}
+	doc.SizeBytes = info.Size()
+	doc.ContentText = extracted
+	return doc, nil
+}
+
 func (s *LocalStore) SearchDocuments(ctx context.Context, workspaceID string, query string, folderID *string) ([]SearchResult, error) {
 	q := strings.TrimSpace(query)
 	if q == "" {

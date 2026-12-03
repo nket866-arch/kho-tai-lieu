@@ -1,0 +1,6 @@
+data/
+frontend/
+.git/
+*.exe
+*.test
+kho-tai-lieu

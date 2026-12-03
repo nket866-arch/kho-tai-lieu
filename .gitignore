@@ -1,0 +1,12 @@
+# Dữ liệu cục bộ
+data/
+
+# Frontend dependencies và bản build
+frontend/node_modules/
+frontend/dist/
+
+# File build Go
+kho-tai-lieu
+kho-tai-lieu.exe
+*.exe
+*.test

@@ -1,0 +1,536 @@
+<script setup>
+import { computed, onMounted, ref } from 'vue'
+import {
+  createFolder,
+  deleteDocument,
+  deleteDocumentsBulk,
+  fetchDocuments,
+  fetchFolders,
+  fetchHealth,
+  renameDocument,
+  renameFolder
+} from './api'
+import DocumentList from './components/DocumentList.vue'
+import FolderTree from './components/FolderTree.vue'
+import PreviewPane from './components/PreviewPane.vue'
+import SearchBar from './components/SearchBar.vue'
+import UploadPanel from './components/UploadPanel.vue'
+
+const healthStatus = ref('Đang kiểm tra kết nối...')
+const healthOk = ref(false)
+
+const folders = ref([])
+const foldersLoading = ref(true)
+const foldersError = ref('')
+
+const documents = ref([])
+const documentsLoading = ref(true)
+const documentsError = ref('')
+
+const selectedFolderId = ref(null)
+const selectedDocument = ref(null)
+const checkedIds = ref([])
+const searchQuery = ref('')
+
+const pendingDelete = ref(null)
+const deleting = ref(false)
+const deleteError = ref('')
+
+const showCreateFolder = ref(false)
+const newFolderName = ref('')
+const creatingFolder = ref(false)
+const createFolderError = ref('')
+
+const desktopSidebarOpen = ref(true)
+const mobileSidebarOpen = ref(false)
+const uploadPanelRef = ref(null)
+
+function toggleSidebar() {
+  if (window.innerWidth < 1000) {
+    mobileSidebarOpen.value = !mobileSidebarOpen.value
+  } else {
+    desktopSidebarOpen.value = !desktopSidebarOpen.value
+  }
+}
+
+const folderMap = computed(() => {
+  const map = new Map()
+  for (const folder of folders.value) {
+    map.set(folder.id, folder)
+  }
+  return map
+})
+
+const breadcrumbs = computed(() => {
+  if (selectedFolderId.value === null) {
+    return [{ id: null, label: 'Tất cả tài liệu' }]
+  }
+  const chain = []
+  let currentId = selectedFolderId.value
+  while (currentId && currentId !== 'root') {
+    const folder = folderMap.value.get(currentId)
+    if (!folder) break
+    chain.unshift({ id: folder.id, label: folder.name })
+    currentId = folder.parent_id
+  }
+  return [{ id: 'root', label: 'Thư mục gốc' }, ...chain]
+})
+
+const currentFolderTitle = computed(() => {
+  if (selectedFolderId.value === null) return 'Tất cả tài liệu'
+  if (selectedFolderId.value === 'root') return 'Thư mục gốc'
+  return folderMap.value.get(selectedFolderId.value)?.name || 'Thư mục hiện tại'
+})
+
+const uploadTargetLabel = computed(() => {
+  if (selectedFolderId.value === null || selectedFolderId.value === 'root') {
+    return 'Thư mục gốc'
+  }
+  return currentFolderTitle.value
+})
+
+const filteredDocuments = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase()
+  if (!q) return documents.value
+  return documents.value.filter((doc) =>
+    doc.display_name.toLowerCase().includes(q)
+  )
+})
+
+const emptyListMessage = computed(() => {
+  if (searchQuery.value.trim() && documents.value.length > 0) {
+    return 'Không tìm thấy tài liệu nào khớp với từ khóa lọc trong danh sách hiện tại.'
+  }
+  return 'Thư mục này chưa có tài liệu nào.'
+})
+
+const selectedDocFolderName = computed(() => {
+  if (!selectedDocument.value || !selectedDocument.value.folder_id) {
+    return 'Thư mục gốc'
+  }
+  return folderMap.value.get(selectedDocument.value.folder_id)?.name || 'Không rõ'
+})
+
+async function loadInitialData() {
+  foldersLoading.value = true
+  documentsLoading.value = true
+  foldersError.value = ''
+  documentsError.value = ''
+
+  try {
+    const health = await fetchHealth()
+    healthOk.value = health?.status === 'ok'
+    healthStatus.value = healthOk.value ? 'Sẵn sàng' : 'Chưa rõ'
+  } catch (err) {
+    healthOk.value = false
+    healthStatus.value = `Lỗi: ${err.message}`
+  }
+
+  try {
+    folders.value = await fetchFolders()
+  } catch (err) {
+    foldersError.value = err.message
+  } finally {
+    foldersLoading.value = false
+  }
+
+  await loadDocuments(selectedFolderId.value)
+}
+
+async function loadDocuments(folderId) {
+  documentsLoading.value = true
+  documentsError.value = ''
+  try {
+    documents.value = await fetchDocuments(folderId)
+  } catch (err) {
+    documentsError.value = err.message
+    if (err instanceof TypeError || /failed to fetch/i.test(err.message)) {
+      healthOk.value = false
+      healthStatus.value = 'Mất kết nối'
+    }
+  } finally {
+    documentsLoading.value = false
+  }
+}
+
+async function handleSelectFolder(folderId) {
+  selectedFolderId.value = folderId
+  selectedDocument.value = null
+  checkedIds.value = []
+  pendingDelete.value = null
+  deleteError.value = ''
+  searchQuery.value = ''
+  mobileSidebarOpen.value = false
+  await loadDocuments(folderId)
+}
+
+function handleToggleCheck(docId) {
+  if (checkedIds.value.includes(docId)) {
+    checkedIds.value = checkedIds.value.filter((id) => id !== docId)
+  } else {
+    checkedIds.value = [...checkedIds.value, docId]
+  }
+}
+
+function handleToggleCheckAll(checked) {
+  if (checked) {
+    checkedIds.value = filteredDocuments.value.map((d) => d.id)
+  } else {
+    const visibleSet = new Set(filteredDocuments.value.map((d) => d.id))
+    checkedIds.value = checkedIds.value.filter((id) => !visibleSet.has(id))
+  }
+}
+
+function requestDeleteSingle(doc) {
+  deleteError.value = ''
+  pendingDelete.value = {
+    ids: [doc.id],
+    label: `tài liệu "${doc.display_name}"`
+  }
+}
+
+function requestDeleteSelected() {
+  if (checkedIds.value.length === 0) return
+  deleteError.value = ''
+  pendingDelete.value = {
+    ids: [...checkedIds.value],
+    label: `${checkedIds.value.length} tài liệu đã chọn`
+  }
+}
+
+async function confirmDelete() {
+  if (!pendingDelete.value || pendingDelete.value.ids.length === 0) return
+  deleting.value = true
+  deleteError.value = ''
+  const idsToDelete = pendingDelete.value.ids
+  try {
+    if (idsToDelete.length === 1) {
+      await deleteDocument(idsToDelete[0])
+    } else {
+      await deleteDocumentsBulk(idsToDelete)
+    }
+
+    const deletedSet = new Set(idsToDelete)
+    documents.value = documents.value.filter((d) => !deletedSet.has(d.id))
+    checkedIds.value = checkedIds.value.filter((id) => !deletedSet.has(id))
+    if (selectedDocument.value && deletedSet.has(selectedDocument.value.id)) {
+      selectedDocument.value = null
+    }
+    pendingDelete.value = null
+  } catch (err) {
+    deleteError.value = err.message || 'Không thể xóa tài liệu'
+  } finally {
+    deleting.value = false
+  }
+}
+
+function cancelDelete() {
+  pendingDelete.value = null
+  deleteError.value = ''
+}
+
+async function handleRenameFolder({ id, name }) {
+  try {
+    await renameFolder(id, name)
+    folders.value = await fetchFolders()
+  } catch (err) {
+    foldersError.value = err.message || 'Không thể đổi tên thư mục'
+  }
+}
+
+async function handleRenameDocument({ id, displayName }) {
+  try {
+    const updated = await renameDocument(id, displayName)
+    documents.value = documents.value.map((d) => (d.id === id ? updated : d))
+    if (selectedDocument.value && selectedDocument.value.id === id) {
+      selectedDocument.value = updated
+    }
+  } catch (err) {
+    documentsError.value = err.message || 'Không thể đổi tên tài liệu'
+  }
+}
+
+function handleSelectDocument(doc) {
+  selectedDocument.value = doc
+}
+
+function closePreview() {
+  selectedDocument.value = null
+}
+
+function toggleCreateFolder() {
+  showCreateFolder.value = !showCreateFolder.value
+  createFolderError.value = ''
+  if (showCreateFolder.value) {
+    newFolderName.value = ''
+  }
+}
+
+async function submitCreateFolder() {
+  const name = newFolderName.value.trim()
+  if (!name) {
+    createFolderError.value = 'Vui lòng nhập tên thư mục.'
+    return
+  }
+
+  creatingFolder.value = true
+  createFolderError.value = ''
+  try {
+    const parentId =
+      selectedFolderId.value && selectedFolderId.value !== 'root'
+        ? selectedFolderId.value
+        : null
+    await createFolder(name, parentId)
+    folders.value = await fetchFolders()
+    newFolderName.value = ''
+    showCreateFolder.value = false
+  } catch (err) {
+    createFolderError.value = err.message
+  } finally {
+    creatingFolder.value = false
+  }
+}
+
+function handleDocumentUploaded(createdDoc) {
+  const matchesCurrent =
+    selectedFolderId.value === null ||
+    (selectedFolderId.value === 'root' && !createdDoc.folder_id) ||
+    createdDoc.folder_id === selectedFolderId.value
+
+  if (matchesCurrent && !documents.value.some((d) => d.id === createdDoc.id)) {
+    documents.value = [createdDoc, ...documents.value]
+  }
+}
+
+onMounted(() => {
+  loadInitialData()
+})
+</script>
+
+<template>
+  <div class="app-shell">
+    <header class="top-bar">
+      <div class="brand-group">
+        <button
+          type="button"
+          class="btn-sidebar-toggle"
+          aria-label="Đóng hoặc mở cây thư mục"
+          title="Đóng / mở cây thư mục"
+          @click="toggleSidebar"
+        >
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M3.5 5.5h13M3.5 10h13M3.5 14.5h13" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+          </svg>
+        </button>
+
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 20 20" fill="none">
+            <path
+              d="M3 5.5A1.5 1.5 0 0 1 4.5 4h3.2l1.6 1.6h6.2A1.5 1.5 0 0 1 17 7.1v7.4a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 14.5v-9Z"
+              stroke="currentColor"
+              stroke-width="1.6"
+            />
+          </svg>
+        </div>
+        <h1 class="brand-title">Kho Tài Liệu</h1>
+      </div>
+
+      <SearchBar v-model="searchQuery" :scope-label="currentFolderTitle" />
+
+      <div class="top-status-group">
+        <span class="status-pill" :class="{ ok: healthOk, err: !healthOk }" :title="healthStatus">
+          <span class="status-dot"></span>
+          {{ healthStatus }}
+        </span>
+        <button type="button" class="btn-refresh" @click="loadInitialData">
+          Tải lại
+        </button>
+      </div>
+    </header>
+
+    <div
+      class="workspace-body"
+      :class="{
+        'has-preview': selectedDocument !== null,
+        'sidebar-collapsed': !desktopSidebarOpen
+      }"
+    >
+      <div
+        v-if="mobileSidebarOpen"
+        class="drawer-backdrop sidebar-backdrop"
+        @click="mobileSidebarOpen = false"
+      ></div>
+
+      <aside
+        class="left-column"
+        :class="{
+          'mobile-open': mobileSidebarOpen,
+          'desktop-hidden': !desktopSidebarOpen
+        }"
+      >
+        <div class="mobile-sidebar-header">
+          <span>Thư mục</span>
+          <button type="button" class="btn-close-preview" @click="mobileSidebarOpen = false">
+            ✕
+          </button>
+        </div>
+        <FolderTree
+          :folders="folders"
+          :selected-folder-id="selectedFolderId"
+          :loading="foldersLoading"
+          :error="foldersError"
+          @select-folder="handleSelectFolder"
+          @rename-folder="handleRenameFolder"
+        />
+      </aside>
+
+      <main class="center-column">
+        <div class="center-header">
+          <nav class="breadcrumbs" aria-label="Đường dẫn thư mục">
+            <template v-for="(crumb, index) in breadcrumbs" :key="`${crumb.id}-${index}`">
+              <span v-if="index > 0" class="crumb-sep">/</span>
+              <button
+                type="button"
+                class="crumb-btn"
+                :class="{ current: index === breadcrumbs.length - 1 }"
+                @click="handleSelectFolder(crumb.id)"
+              >
+                {{ crumb.label }}
+              </button>
+            </template>
+          </nav>
+
+          <div class="folder-title-row">
+            <div class="folder-heading">
+              <h2 class="folder-title">{{ currentFolderTitle }}</h2>
+              <span class="folder-count">{{ filteredDocuments.length }} tài liệu</span>
+            </div>
+
+            <div class="toolbar-actions">
+              <button
+                v-if="checkedIds.length > 0"
+                type="button"
+                class="btn-danger-solid"
+                @click="requestDeleteSelected"
+              >
+                Xóa đã chọn ({{ checkedIds.length }})
+              </button>
+              <button type="button" class="btn-outline-teal" @click="toggleCreateFolder">
+                <svg class="btn-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path
+                    d="M3 5.5A1.5 1.5 0 0 1 4.5 4h3.2l1.6 1.6h6.2A1.5 1.5 0 0 1 17 7.1v7.4a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 14.5v-9Z"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                  />
+                  <path d="M10 8.5v4M8 10.5h4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                </svg>
+                Tạo thư mục
+              </button>
+              <button
+                type="button"
+                class="btn-primary-teal"
+                @click="uploadPanelRef?.openFilePicker()"
+              >
+                <svg class="btn-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path
+                    d="M10 13V4.5m0 0L6.5 8M10 4.5 13.5 8M4 13.5V15a1.5 1.5 0 0 0 1.5 1.5h9A1.5 1.5 0 0 0 16 15v-1.5"
+                    stroke="currentColor"
+                    stroke-width="1.6"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+                Tải tài liệu
+              </button>
+            </div>
+          </div>
+
+          <form
+            v-if="showCreateFolder"
+            class="create-folder-form"
+            @submit.prevent="submitCreateFolder"
+          >
+            <input
+              v-model="newFolderName"
+              type="text"
+              class="text-input"
+              :placeholder="`Tên thư mục mới trong ${uploadTargetLabel}`"
+              :disabled="creatingFolder"
+              autofocus
+            />
+            <button type="submit" class="btn-primary-teal" :disabled="creatingFolder">
+              {{ creatingFolder ? 'Đang tạo...' : 'Lưu' }}
+            </button>
+            <button
+              type="button"
+              class="btn-secondary"
+              :disabled="creatingFolder"
+              @click="showCreateFolder = false"
+            >
+              Hủy
+            </button>
+            <p v-if="createFolderError" class="form-error">{{ createFolderError }}</p>
+          </form>
+          <div v-if="pendingDelete" class="delete-confirm-bar">
+            <span>Bạn có chắc muốn xóa vĩnh viễn {{ pendingDelete.label }}?</span>
+            <div class="delete-confirm-actions">
+              <button
+                type="button"
+                class="btn-danger-solid"
+                :disabled="deleting"
+                @click="confirmDelete"
+              >
+                {{ deleting ? 'Đang xóa...' : 'Xác nhận xóa' }}
+              </button>
+              <button
+                type="button"
+                class="btn-secondary"
+                :disabled="deleting"
+                @click="cancelDelete"
+              >
+                Hủy
+              </button>
+            </div>
+            <p v-if="deleteError" class="form-error">{{ deleteError }}</p>
+          </div>
+        </div>
+
+        <DocumentList
+          :documents="filteredDocuments"
+          :selected-document-id="selectedDocument?.id ?? null"
+          :checked-ids="checkedIds"
+          :loading="documentsLoading"
+          :error="documentsError"
+          :empty-message="emptyListMessage"
+          @select-document="handleSelectDocument"
+          @toggle-check="handleToggleCheck"
+          @toggle-check-all="handleToggleCheckAll"
+          @delete-document="requestDeleteSingle"
+          @rename-document="handleRenameDocument"
+        />
+
+        <UploadPanel
+          ref="uploadPanelRef"
+          :target-folder-id="selectedFolderId"
+          :target-folder-label="uploadTargetLabel"
+          @uploaded="handleDocumentUploaded"
+        />
+      </main>
+
+      <div
+        v-if="selectedDocument !== null"
+        class="drawer-backdrop preview-backdrop"
+        @click="closePreview"
+      ></div>
+
+      <aside v-if="selectedDocument !== null" class="right-column">
+        <PreviewPane
+          :document="selectedDocument"
+          :folder-name="selectedDocFolderName"
+          @close="closePreview"
+          @delete-document="requestDeleteSingle"
+        />
+      </aside>
+    </div>
+  </div>
+</template>

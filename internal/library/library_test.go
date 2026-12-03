@@ -1,0 +1,363 @@
+package library
+
+import (
+	"archive/zip"
+	"bytes"
+	"encoding/json"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestOpenDBAndEmptyEndpoints(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.sqlite3")
+	uploadsDir := t.TempDir()
+	previewsDir := t.TempDir()
+	db, err := OpenDB(dbPath)
+	if err != nil {
+		t.Fatalf("OpenDB thất bại: %v", err)
+	}
+	defer db.Close()
+
+	var fkEnabled int
+	if err := db.QueryRow("PRAGMA foreign_keys;").Scan(&fkEnabled); err != nil {
+		t.Fatalf("kiểm tra PRAGMA foreign_keys thất bại: %v", err)
+	}
+	if fkEnabled != 1 {
+		t.Fatalf("kỳ vọng foreign_keys = 1, nhận được %d", fkEnabled)
+	}
+
+	router := NewRouter(db, uploadsDir, previewsDir, filepath.Join(t.TempDir(), "missing-dist"))
+
+	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/health trả mã %d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/folders", nil)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/folders trả mã %d", rec.Code)
+	}
+	var folders []Folder
+	if err := json.Unmarshal(rec.Body.Bytes(), &folders); err != nil {
+		t.Fatalf("giải mã JSON /api/folders thất bại: %v", err)
+	}
+	if folders == nil || len(folders) != 0 {
+		t.Fatalf("kỳ vọng mảng rỗng [], nhận được %v", rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/documents", nil)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/documents trả mã %d", rec.Code)
+	}
+	var docs []Document
+	if err := json.Unmarshal(rec.Body.Bytes(), &docs); err != nil {
+		t.Fatalf("giải mã JSON /api/documents thất bại: %v", err)
+	}
+	if docs == nil || len(docs) != 0 {
+		t.Fatalf("kỳ vọng mảng rỗng [], nhận được %v", rec.Body.String())
+	}
+}
+
+func TestFolderAndDocumentFlow(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.sqlite3")
+	uploadsDir := t.TempDir()
+	previewsDir := t.TempDir()
+	db, err := OpenDB(dbPath)
+	if err != nil {
+		t.Fatalf("OpenDB thất bại: %v", err)
+	}
+	defer db.Close()
+
+	router := NewRouter(db, uploadsDir, previewsDir, filepath.Join(t.TempDir(), "missing-dist"))
+
+	// 1. Từ chối tên thư mục rỗng và parent_id không tồn tại
+	rec := doJSONRequest(t, router, http.MethodPost, "/api/folders", `{"name":"   "}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("kỳ vọng 400 cho tên rỗng, nhận được %d", rec.Code)
+	}
+	rec = doJSONRequest(t, router, http.MethodPost, "/api/folders", `{"name":"Con","parent_id":"khong-ton-tai"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("kỳ vọng 400 cho parent_id không tồn tại, nhận được %d", rec.Code)
+	}
+
+	// 2. Tạo thư mục cha và thư mục con
+	rec = doJSONRequest(t, router, http.MethodPost, "/api/folders", `{"name":"Tài liệu học"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("tạo thư mục cha thất bại: %d %s", rec.Code, rec.Body.String())
+	}
+	var parentFolder Folder
+	_ = json.Unmarshal(rec.Body.Bytes(), &parentFolder)
+
+	rec = doJSONRequest(t, router, http.MethodPost, "/api/folders", `{"name":"Môn Toán","parent_id":"`+parentFolder.ID+`"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("tạo thư mục con thất bại: %d %s", rec.Code, rec.Body.String())
+	}
+	var childFolder Folder
+	_ = json.Unmarshal(rec.Body.Bytes(), &childFolder)
+
+	// 3. Từ chối file không hỗ trợ (.exe) và file .docx giả (không phải OOXML)
+	rec = doMultipartUpload(t, router, childFolder.ID, "tool.exe", []byte("MZ-fake"))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("kỳ vọng 400 cho .exe, nhận được %d", rec.Code)
+	}
+	rec = doMultipartUpload(t, router, childFolder.ID, "gia-mao.docx", []byte("not-a-zip-docx"))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("kỳ vọng 400 cho .docx giả mạo, nhận được %d", rec.Code)
+	}
+
+	// 4. Upload PDF hợp lệ
+	pdfBytes := []byte("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n")
+	rec = doMultipartUpload(t, router, childFolder.ID, "de-cuong.pdf", pdfBytes)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload PDF thất bại: %d %s", rec.Code, rec.Body.String())
+	}
+	var pdfDoc Document
+	_ = json.Unmarshal(rec.Body.Bytes(), &pdfDoc)
+
+	// 5. Upload DOCX hợp lệ mang tên tiếng Việt và kiểm tra tải xuống
+	docxBytes := buildZipBytes(t, map[string]string{
+		"[Content_Types].xml": `<Types></Types>`,
+		"word/document.xml":   `<w:document><w:body><w:p><w:r><w:t>Xin chào</w:t></w:r></w:p></w:body></w:document>`,
+	})
+	rec = doMultipartUpload(t, router, childFolder.ID, "Nguyễn Văn Kết.docx", docxBytes)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload DOCX hợp lệ thất bại: %d %s", rec.Code, rec.Body.String())
+	}
+	var docxDoc Document
+	_ = json.Unmarshal(rec.Body.Bytes(), &docxDoc)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/documents/"+docxDoc.ID+"/download", nil)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), docxBytes) {
+		t.Fatalf("tải xuống DOCX không khớp nội dung gốc: code=%d", rec.Code)
+	}
+
+	// 6. Upload XLSX nhiều sheet và kiểm tra preview bảng tính
+	xlsxBytes := buildZipBytes(t, map[string]string{
+		"[Content_Types].xml": `<Types></Types>`,
+		"xl/workbook.xml": `<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Thu chi" sheetId="1" r:id="rId1"/>
+    <sheet name="Tổng hợp" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>`,
+		"xl/_rels/workbook.xml.rels": `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships>
+  <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Target="worksheets/sheet2.xml"/>
+</Relationships>`,
+		"xl/sharedStrings.xml": `<?xml version="1.0" encoding="UTF-8"?>
+<sst><si><t>Khoản mục</t></si><si><t>Số tiền</t></si><si><t>Tổng</t></si></sst>`,
+		"xl/worksheets/sheet1.xml": `<?xml version="1.0" encoding="UTF-8"?>
+<worksheet><sheetData>
+  <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>
+  <row r="2"><c r="A2" t="inlineStr"><is><t>Sách</t></is></c><c r="B2" t="n"><v>120000</v></c></row>
+</sheetData></worksheet>`,
+		"xl/worksheets/sheet2.xml": `<?xml version="1.0" encoding="UTF-8"?>
+<worksheet><sheetData>
+  <row r="1"><c r="A1" t="s"><v>2</v></c><c r="B1" t="n"><v>120000</v></c></row>
+</sheetData></worksheet>`,
+	})
+	rec = doMultipartUpload(t, router, childFolder.ID, "bang-tinh.xlsx", xlsxBytes)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload XLSX thất bại: %d %s", rec.Code, rec.Body.String())
+	}
+	var xlsxDoc Document
+	_ = json.Unmarshal(rec.Body.Bytes(), &xlsxDoc)
+
+	req = httptest.NewRequest(http.MethodGet, "/api/documents/"+xlsxDoc.ID+"/preview?sheet=Tổng+hợp", nil)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("preview XLSX thất bại: %d %s", rec.Code, rec.Body.String())
+	}
+	var xlsxPreview PreviewResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &xlsxPreview)
+	if xlsxPreview.Mode != "table" || len(xlsxPreview.Sheets) != 2 || xlsxPreview.ActiveSheet != "Tổng hợp" {
+		t.Fatalf("preview XLSX sai cấu trúc: %+v", xlsxPreview)
+	}
+	if len(xlsxPreview.Rows) != 1 || xlsxPreview.Rows[0][0] != "Tổng" || xlsxPreview.Rows[0][1] != "120000" {
+		t.Fatalf("dữ liệu sheet Tổng hợp sai: %+v", xlsxPreview.Rows)
+	}
+
+	// 7. Kiểm tra ZIP preview không bung file ra đĩa
+	zipBytes := buildZipBytes(t, map[string]string{
+		"readme.txt": "hello zip",
+		"sub/a.csv":  "a,b\n1,2\n",
+	})
+	rec = doMultipartUpload(t, router, childFolder.ID, "goi-tai-lieu.zip", zipBytes)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload ZIP thất bại: %d %s", rec.Code, rec.Body.String())
+	}
+	var zipDoc Document
+	_ = json.Unmarshal(rec.Body.Bytes(), &zipDoc)
+
+	req = httptest.NewRequest(http.MethodGet, "/api/documents/"+zipDoc.ID+"/preview", nil)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("preview ZIP thất bại: %d %s", rec.Code, rec.Body.String())
+	}
+	var zipPreview PreviewResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &zipPreview)
+	if zipPreview.Mode != "zip" || zipPreview.TotalEntries != 2 {
+		t.Fatalf("preview ZIP sai: %+v", zipPreview)
+	}
+
+	// 8. Kiểm tra file hỏng đã lưu từ trước trả về 422 INVALID_FILE_CONTENT khi xem trước
+	corruptKey := "corrupt-existing.docx"
+	_ = os.WriteFile(filepath.Join(uploadsDir, corruptKey), []byte("PK-corrupt-42-bytes"), 0o644)
+	_ = CreateDocument(t.Context(), db, Document{
+		ID:          "corrupt-doc-1",
+		FolderID:    &childFolder.ID,
+		DisplayName: "hong.docx",
+		StorageKey:  corruptKey,
+		FileType:    "DOCX",
+		SizeBytes:   19,
+		CreatedAt:   "2026-12-03T00:00:00Z",
+	})
+
+	req = httptest.NewRequest(http.MethodGet, "/api/documents/corrupt-doc-1/preview", nil)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("kỳ vọng 422 cho file DOCX hỏng đã lưu, nhận được %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 9. Kiểm tra cache preview PDF cho file Office hợp lệ
+	converter := NewOfficeConverter(previewsDir)
+	cachedPDFPath := converter.PreviewPDFPath(docxDoc)
+	_ = os.WriteFile(cachedPDFPath, pdfBytes, 0o644)
+
+	req = httptest.NewRequest(http.MethodGet, "/api/documents/"+docxDoc.ID+"/preview", nil)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("preview DOCX có cache thất bại: %d %s", rec.Code, rec.Body.String())
+	}
+	var docxPreview PreviewResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &docxPreview)
+	if !docxPreview.Cached || docxPreview.Mode != "pdf" {
+		t.Fatalf("kỳ vọng dùng lại bản PDF đã cache, nhận được %+v", docxPreview)
+	}
+
+	// 10. Kiểm tra xóa từng tài liệu và xóa nhiều tài liệu
+	req = httptest.NewRequest(http.MethodDelete, "/api/documents/"+docxDoc.ID, nil)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("xóa đơn lẻ thất bại: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(cachedPDFPath); !os.IsNotExist(err) {
+		t.Fatalf("kỳ vọng bản PDF cache đã bị xóa sau khi xóa tài liệu")
+	}
+
+	rec = doJSONRequest(t, router, http.MethodPost, "/api/documents/bulk-delete", `{"ids":["`+pdfDoc.ID+`","`+zipDoc.ID+`"]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("xóa nhiều tài liệu thất bại: %d %s", rec.Code, rec.Body.String())
+	}
+	var bulkResp struct {
+		DeletedIDs   []string `json:"deleted_ids"`
+		DeletedCount int      `json:"deleted_count"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &bulkResp)
+	if bulkResp.DeletedCount != 2 {
+		t.Fatalf("kỳ vọng xóa 2 tài liệu, nhận được %+v", bulkResp)
+	}
+
+	// 11. Kiểm tra đổi tên thư mục
+	rec = doJSONRequest(t, router, http.MethodPatch, "/api/folders/"+childFolder.ID, `{"name":"Toán cao cấp"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("đổi tên thư mục thất bại: %d %s", rec.Code, rec.Body.String())
+	}
+	var renamedFolder Folder
+	_ = json.Unmarshal(rec.Body.Bytes(), &renamedFolder)
+	if renamedFolder.Name != "Toán cao cấp" {
+		t.Fatalf("tên thư mục sau khi đổi không khớp: %+v", renamedFolder)
+	}
+
+	rec = doJSONRequest(t, router, http.MethodPatch, "/api/folders/"+childFolder.ID, `{"name":"  "}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("kỳ vọng 400 cho tên rỗng khi đổi tên, nhận được %d", rec.Code)
+	}
+
+	// 12. Kiểm tra đổi tên tài liệu
+	rec = doJSONRequest(t, router, http.MethodPatch, "/api/documents/"+xlsxDoc.ID, `{"display_name":"Báo cáo quý 4.xlsx"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("đổi tên tài liệu thất bại: %d %s", rec.Code, rec.Body.String())
+	}
+	var renamedDoc Document
+	_ = json.Unmarshal(rec.Body.Bytes(), &renamedDoc)
+	if renamedDoc.DisplayName != "Báo cáo quý 4.xlsx" {
+		t.Fatalf("tên tài liệu sau khi đổi không khớp: %+v", renamedDoc)
+	}
+}
+
+func buildZipBytes(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, content := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("zip create %s: %v", name, err)
+		}
+		if _, err := io.WriteString(w, content); err != nil {
+			t.Fatalf("zip write %s: %v", name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func doJSONRequest(t *testing.T, handler http.Handler, method, target, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, target, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func doMultipartUpload(t *testing.T, handler http.Handler, folderID, filename string, content []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	if folderID != "" {
+		if err := mw.WriteField("folder_id", folderID); err != nil {
+			t.Fatalf("WriteField: %v", err)
+		}
+	}
+	fw, err := mw.CreateFormFile("file", filename)
+	if err != nil {
+		t.Fatalf("CreateFormFile: %v", err)
+	}
+	if _, err := io.Copy(fw, bytes.NewReader(content)); err != nil {
+		t.Fatalf("Copy: %v", err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("Close multipart: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/documents", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	return rec
+}

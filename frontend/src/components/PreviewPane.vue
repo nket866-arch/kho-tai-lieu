@@ -1,0 +1,506 @@
+<script setup>
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { fetchDocumentPreview, getDocumentDownloadUrl } from '../api'
+
+const props = defineProps({
+  document: {
+    type: Object,
+    required: true
+  },
+  folderName: {
+    type: String,
+    default: 'Thư mục gốc'
+  }
+})
+
+const emit = defineEmits(['close', 'delete-document'])
+
+const loading = ref(false)
+const loadingText = ref('Đang tải...')
+const preview = ref(null)
+const errorMessage = ref('')
+const errorCode = ref('')
+const mediaError = ref(false)
+const expanded = ref(false)
+const imageFit = ref('fit') // 'fit' | 'actual'
+const markdownRendered = ref(true)
+
+let currentAbort = null
+let requestSeq = 0
+
+const officeTypes = new Set([
+  'DOCX', 'DOC', 'ODT', 'RTF',
+  'PPTX', 'PPT', 'ODP',
+  'XLS', 'ODS'
+])
+
+const downloadUrl = computed(() => getDocumentDownloadUrl(props.document.id))
+
+const canExpand = computed(() =>
+  preview.value &&
+  ['pdf', 'table', 'text', 'image', 'zip'].includes(preview.value.mode)
+)
+
+function fileBadgeClass(fileType) {
+  const type = (fileType || '').toUpperCase()
+  if (type === 'PDF') return 'badge-pdf'
+  if (['DOCX', 'DOC', 'ODT', 'RTF'].includes(type)) return 'badge-docx'
+  if (['PPTX', 'PPT', 'ODP'].includes(type)) return 'badge-pptx'
+  if (['XLSX', 'XLS', 'ODS', 'CSV', 'TSV'].includes(type)) return 'badge-xlsx'
+  if (['JPG', 'JPEG', 'PNG', 'WEBP', 'GIF', 'BMP'].includes(type)) return 'badge-img'
+  if (['MP3', 'WAV', 'OGG', 'MP4', 'WEBM'].includes(type)) return 'badge-media'
+  if (type === 'ZIP') return 'badge-zip'
+  return 'badge-txt'
+}
+
+function formatSize(bytes) {
+  if (!bytes || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB']
+  let value = bytes
+  let unitIndex = 0
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024
+    unitIndex += 1
+  }
+  return `${value.toFixed(unitIndex === 0 ? 0 : 2).replace('.', ',')} ${units[unitIndex]}`
+}
+
+function formatDate(isoString) {
+  if (!isoString) return 'Không rõ'
+  const date = new Date(isoString)
+  if (Number.isNaN(date.getTime())) return isoString
+  return date.toLocaleString('vi-VN', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit'
+  })
+}
+
+async function loadPreview(doc, sheet = '') {
+  if (currentAbort) {
+    currentAbort.abort()
+  }
+  const controller = new AbortController()
+  currentAbort = controller
+  const seq = ++requestSeq
+
+  loading.value = true
+  loadingText.value = officeTypes.has((doc.file_type || '').toUpperCase())
+    ? 'Đang tạo bản xem trước...'
+    : 'Đang tải...'
+  errorMessage.value = ''
+  errorCode.value = ''
+  mediaError.value = false
+  if (!sheet) {
+    preview.value = null
+  }
+
+  try {
+    const data = await fetchDocumentPreview(doc.id, {
+      sheet,
+      signal: controller.signal
+    })
+    if (seq !== requestSeq) return
+    preview.value = data
+  } catch (err) {
+    if (err.name === 'AbortError' || seq !== requestSeq) return
+    preview.value = null
+    errorMessage.value = err.message || 'Không thể tải bản xem trước'
+    errorCode.value = err.code || ''
+  } finally {
+    if (seq === requestSeq) {
+      loading.value = false
+    }
+  }
+}
+
+watch(
+  () => props.document?.id,
+  () => {
+    imageFit.value = 'fit'
+    markdownRendered.value = true
+    if (props.document) {
+      loadPreview(props.document)
+    }
+  },
+  { immediate: true }
+)
+
+function selectSheet(sheetName) {
+  if (!props.document || sheetName === preview.value?.active_sheet) return
+  loadPreview(props.document, sheetName)
+}
+
+function escapeHTML(str) {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+function formatInlineMarkdown(escaped) {
+  return escaped
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*([^*]+)\*/g, '<em>$1</em>')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+}
+
+const safeMarkdownHtml = computed(() => {
+  if (!preview.value?.is_markdown || !preview.value?.content) return ''
+  const lines = escapeHTML(preview.value.content).split(/\r?\n/)
+  const out = []
+  let inCode = false
+  let inList = false
+
+  const closeList = () => {
+    if (inList) {
+      out.push('</ul>')
+      inList = false
+    }
+  }
+
+  for (const line of lines) {
+    if (line.startsWith('```')) {
+      closeList()
+      if (!inCode) {
+        out.push('<pre class="md-code-block"><code>')
+        inCode = true
+      } else {
+        out.push('</code></pre>')
+        inCode = false
+      }
+      continue
+    }
+    if (inCode) {
+      out.push(line + '\n')
+      continue
+    }
+    if (line.startsWith('### ')) {
+      closeList()
+      out.push(`<h4>${formatInlineMarkdown(line.slice(4))}</h4>`)
+    } else if (line.startsWith('## ')) {
+      closeList()
+      out.push(`<h3>${formatInlineMarkdown(line.slice(3))}</h3>`)
+    } else if (line.startsWith('# ')) {
+      closeList()
+      out.push(`<h2>${formatInlineMarkdown(line.slice(2))}</h2>`)
+    } else if (/^[-*] /.test(line)) {
+      if (!inList) {
+        out.push('<ul>')
+        inList = true
+      }
+      out.push(`<li>${formatInlineMarkdown(line.slice(2))}</li>`)
+    } else if (line.trim() === '') {
+      closeList()
+      out.push('<br />')
+    } else {
+      closeList()
+      out.push(`<p>${formatInlineMarkdown(line)}</p>`)
+    }
+  }
+  closeList()
+  if (inCode) out.push('</code></pre>')
+  return out.join('')
+})
+
+function handleKeyDown(e) {
+  if (e.key === 'Escape' && expanded.value) {
+    expanded.value = false
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', handleKeyDown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleKeyDown)
+  if (currentAbort) currentAbort.abort()
+})
+</script>
+
+<template>
+  <div class="preview-pane" :class="{ 'is-expanded': expanded }">
+    <div v-if="expanded" class="expanded-backdrop" @click="expanded = false"></div>
+
+    <div class="preview-shell" :class="{ 'expanded-modal': expanded }">
+      <div class="preview-header">
+        <h2>Xem trước</h2>
+        <div class="preview-header-actions">
+          <button
+            v-if="canExpand"
+            type="button"
+            class="btn-expand"
+            @click="expanded = !expanded"
+          >
+            {{ expanded ? 'Thu gọn' : 'Mở rộng' }}
+          </button>
+          <button
+            type="button"
+            class="btn-close-preview"
+            aria-label="Đóng khung xem trước"
+            @click="expanded ? (expanded = false) : emit('close')"
+          >
+            ✕
+          </button>
+        </div>
+      </div>
+
+      <div class="preview-file-title">
+        <span class="file-type-icon" :class="fileBadgeClass(document.file_type)">
+          {{ document.file_type || 'FILE' }}
+        </span>
+        <span class="preview-filename">{{ document.display_name }}</span>
+      </div>
+
+      <!-- Loading -->
+      <div v-if="loading" class="preview-status-card">
+        <div class="spinner" aria-hidden="true"></div>
+        <span>{{ loadingText }}</span>
+      </div>
+
+      <!-- Error states -->
+      <div v-else-if="errorMessage" class="preview-status-card is-error">
+        <template v-if="errorCode === 'INVALID_FILE_CONTENT'">
+          <strong>File không hợp lệ</strong>
+          <p>{{ errorMessage }}</p>
+        </template>
+
+        <template v-else-if="errorCode === 'LIBREOFFICE_NOT_FOUND'">
+          <strong>Chưa cài đặt hoặc chưa cấu hình LibreOffice</strong>
+          <p>
+            Để xem trước file Office (DOCX, DOC, PPTX, XLS, ODT...), hãy cài LibreOffice
+            và đặt biến môi trường <code>SOFFICE_PATH</code> trỏ tới <code>soffice.exe</code>
+            (ví dụ: <code>C:\Program Files\LibreOffice\program\soffice.exe</code>), sau đó khởi động lại backend.
+          </p>
+        </template>
+
+        <template v-else>
+          <strong>Không thể xem trước</strong>
+          <p>{{ errorMessage }}</p>
+        </template>
+      </div>
+
+      <!-- Preview Modes -->
+      <template v-else-if="preview">
+        <!-- PDF / Converted Office PDF / Presentation -->
+        <template v-if="preview.mode === 'pdf'">
+          <div v-if="preview.is_presentation" class="preview-hint">
+            Trình chiếu PDF — dùng thanh điều hướng trang của trình xem để chuyển slide.
+          </div>
+          <div class="pdf-viewer-wrap">
+            <iframe
+              :key="`${document.id}-${preview.content_url}`"
+              :src="preview.content_url"
+              class="pdf-viewer"
+              title="Xem trước PDF"
+            ></iframe>
+          </div>
+        </template>
+
+        <!-- Spreadsheet Table (XLSX, CSV, TSV) -->
+        <template v-else-if="preview.mode === 'table'">
+          <div v-if="preview.sheets && preview.sheets.length > 1" class="sheet-tabs">
+            <button
+              v-for="sheet in preview.sheets"
+              :key="sheet"
+              type="button"
+              class="sheet-tab"
+              :class="{ active: sheet === preview.active_sheet }"
+              @click="selectSheet(sheet)"
+            >
+              {{ sheet }}
+            </button>
+          </div>
+
+          <div v-if="preview.truncated" class="preview-hint">
+            Đang hiển thị {{ preview.max_rows }} / {{ preview.total_rows }} dòng đầu tiên.
+          </div>
+
+          <div v-if="!preview.rows || preview.rows.length === 0" class="preview-placeholder">
+            <p>Sheet này không có dữ liệu.</p>
+          </div>
+
+          <div v-else class="sheet-table-wrap">
+            <table class="sheet-table">
+              <tbody>
+                <tr v-for="(row, rIdx) in preview.rows" :key="rIdx" :class="{ 'header-row': rIdx === 0 }">
+                  <td class="row-num">{{ rIdx + 1 }}</td>
+                  <td v-for="(cell, cIdx) in row" :key="cIdx">{{ cell }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </template>
+
+        <!-- Text / Markdown / Code -->
+        <template v-else-if="preview.mode === 'text'">
+          <div v-if="preview.is_markdown" class="preview-subtoolbar">
+            <button
+              type="button"
+              class="btn-tab-mini"
+              :class="{ active: markdownRendered }"
+              @click="markdownRendered = true"
+            >
+              Xem Markdown
+            </button>
+            <button
+              type="button"
+              class="btn-tab-mini"
+              :class="{ active: !markdownRendered }"
+              @click="markdownRendered = false"
+            >
+              Văn bản gốc
+            </button>
+          </div>
+
+          <div v-if="preview.truncated" class="preview-hint">
+            Nội dung đã được rút gọn (chỉ đọc phần đầu của file lớn).
+          </div>
+
+          <div
+            v-if="preview.is_markdown && markdownRendered"
+            class="markdown-preview-box"
+            v-html="safeMarkdownHtml"
+          ></div>
+          <pre v-else class="text-preview-box">{{ preview.content }}</pre>
+        </template>
+
+        <!-- Image -->
+        <template v-else-if="preview.mode === 'image'">
+          <div class="preview-subtoolbar">
+            <button
+              type="button"
+              class="btn-tab-mini"
+              :class="{ active: imageFit === 'fit' }"
+              @click="imageFit = 'fit'"
+            >
+              Vừa khung
+            </button>
+            <button
+              type="button"
+              class="btn-tab-mini"
+              :class="{ active: imageFit === 'actual' }"
+              @click="imageFit = 'actual'"
+            >
+              Kích thước thật
+            </button>
+          </div>
+          <div class="image-preview-wrap" :class="{ actual: imageFit === 'actual' }">
+            <img
+              :src="preview.content_url"
+              :alt="document.display_name"
+              class="image-preview"
+              :class="{ actual: imageFit === 'actual' }"
+            />
+          </div>
+        </template>
+
+        <!-- Audio -->
+        <template v-else-if="preview.mode === 'audio'">
+          <div v-if="!mediaError" class="media-preview-wrap">
+            <audio
+              :key="document.id"
+              controls
+              class="audio-player"
+              :src="preview.content_url"
+              @error="mediaError = true"
+            ></audio>
+          </div>
+          <div v-else class="preview-status-card is-error">
+            <strong>Không thể phát âm thanh</strong>
+            <p>Trình duyệt không hỗ trợ codec của file này. Hãy tải file gốc về máy để mở.</p>
+          </div>
+        </template>
+
+        <!-- Video -->
+        <template v-else-if="preview.mode === 'video'">
+          <div v-if="!mediaError" class="media-preview-wrap">
+            <video
+              :key="document.id"
+              controls
+              class="video-player"
+              :src="preview.content_url"
+              @error="mediaError = true"
+            ></video>
+          </div>
+          <div v-else class="preview-status-card is-error">
+            <strong>Không thể phát video</strong>
+            <p>Trình duyệt không hỗ trợ codec của file này. Hãy tải file gốc về máy để mở.</p>
+          </div>
+        </template>
+
+        <!-- ZIP Entries -->
+        <template v-else-if="preview.mode === 'zip'">
+          <div class="preview-hint">
+            Gói nén ZIP gồm {{ preview.total_entries }} mục{{ preview.truncated ? ' (đang hiển thị 500 mục đầu)' : '' }}.
+          </div>
+          <div class="sheet-table-wrap">
+            <table class="sheet-table">
+              <thead>
+                <tr>
+                  <th>Tên mục</th>
+                  <th>Loại</th>
+                  <th>Dung lượng</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(entry, idx) in preview.entries" :key="idx">
+                  <td class="zip-entry-name">{{ entry.name }}</td>
+                  <td>{{ entry.is_dir ? 'Thư mục' : 'Tệp' }}</td>
+                  <td>{{ entry.is_dir ? '—' : formatSize(entry.uncompressed_size) }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </template>
+
+        <!-- Unsupported -->
+        <div v-else class="preview-placeholder">
+          <strong>Chưa hỗ trợ xem trước</strong>
+          <p class="preview-subtext">
+            Định dạng {{ document.file_type }} chưa có trình xem trực tiếp. Hãy tải file gốc về máy.
+          </p>
+        </div>
+      </template>
+
+      <dl class="meta-grid">
+        <dt>Thư mục</dt>
+        <dd>{{ folderName }}</dd>
+        <dt>Dung lượng</dt>
+        <dd>{{ formatSize(document.size_bytes) }} ({{ document.size_bytes }} byte)</dd>
+        <dt>Ngày tải lên</dt>
+        <dd>{{ formatDate(document.created_at) }}</dd>
+        <dt>Mã lưu trữ</dt>
+        <dd><code>{{ document.storage_key }}</code></dd>
+      </dl>
+
+      <div class="preview-footer preview-footer-actions">
+        <a :href="downloadUrl" class="btn-primary-link btn-download-flex" download>
+          <svg class="btn-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path
+              d="M10 3.5V12m0 0-3.5-3.5M10 12l3.5-3.5M4 13.5V15a1.5 1.5 0 0 0 1.5 1.5h9A1.5 1.5 0 0 0 16 15v-1.5"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+          Tải xuống
+        </a>
+        <button
+          type="button"
+          class="btn-danger-outline"
+          @click="emit('delete-document', document)"
+        >
+          Xóa
+        </button>
+      </div>
+    </div>
+  </div>
+</template>

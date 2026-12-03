@@ -433,7 +433,7 @@ func TestEditAndSaveDOCXContent(t *testing.T) {
 
 	docxBytes := buildZipBytes(t, map[string]string{
 		"[Content_Types].xml": `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>`,
-		"word/document.xml":   `<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Noi dung ban dau</w:t></w:r></w:p></w:body></w:document>`,
+		"word/document.xml":   `<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Times New Roman"/><w:sz w:val="26"/></w:rPr><w:t>Noi dung ban dau</w:t></w:r></w:p></w:body></w:document>`,
 	})
 	rec := doMultipartUpload(t, router, "", "bai-tap.docx", docxBytes)
 	if rec.Code != http.StatusCreated {
@@ -459,10 +459,32 @@ func TestEditAndSaveDOCXContent(t *testing.T) {
 		t.Fatalf("unexpected editResp: %+v", editResp)
 	}
 
-	// 2. PUT /content
-	saveRec := doJSONRequest(t, router, http.MethodPut, "/api/documents/"+doc.ID+"/content", `{"content":"<p>Noi dung <strong>da cap nhat</strong></p>"}`)
+	// 2. PUT /content (giữ data-p="0" như trình soạn thảo gửi lên)
+	saveRec := doJSONRequest(t, router, http.MethodPut, "/api/documents/"+doc.ID+"/content", `{"content":"<p data-p=\"0\">Noi dung da cap nhat</p>"}`)
 	if saveRec.Code != http.StatusOK {
 		t.Fatalf("PUT /content failed (%d): %s", saveRec.Code, saveRec.Body.String())
+	}
+
+	// Kiểm tra font Times New Roman và sz=26 vẫn được giữ nguyên trong file DOCX đã lưu
+	savedDOCX, err := os.ReadFile(filepath.Join(uploadsDir, filepath.Base(doc.StorageKey)))
+	if err != nil {
+		t.Fatalf("read saved docx: %v", err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(savedDOCX), int64(len(savedDOCX)))
+	if err != nil {
+		t.Fatalf("zip open saved docx: %v", err)
+	}
+	var savedDocXML string
+	for _, f := range zr.File {
+		if f.Name == "word/document.xml" {
+			rc, _ := f.Open()
+			b, _ := io.ReadAll(rc)
+			_ = rc.Close()
+			savedDocXML = string(b)
+		}
+	}
+	if !strings.Contains(savedDocXML, "Times New Roman") || !strings.Contains(savedDocXML, `w:val="26"`) || !strings.Contains(savedDocXML, `w:val="center"`) {
+		t.Fatalf("expected original font, size, and alignment preserved, got: %s", savedDocXML)
 	}
 
 	// 3. Search updated keyword

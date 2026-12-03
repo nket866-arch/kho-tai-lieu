@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -146,9 +147,18 @@ func handleSaveDocumentContent(w http.ResponseWriter, r *http.Request, store Sto
 		}
 	} else {
 		updatedPath = filepath.Join(tempDir, "edited.docx")
-		if err := htmlToDOCX(r.Context(), converter, req.Content, updatedPath); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "không thể lưu thành tệp DOCX: "+err.Error())
-			return
+		var saved bool
+		if origPath, cleanup, openErr := store.OpenLocalFile(r.Context(), doc); openErr == nil {
+			if patchErr := patchDOCXInPlace(origPath, req.Content, updatedPath); patchErr == nil {
+				saved = true
+			}
+			cleanup()
+		}
+		if !saved {
+			if err := htmlToDOCX(r.Context(), converter, req.Content, updatedPath); err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "không thể lưu thành tệp DOCX: "+err.Error())
+				return
+			}
 		}
 	}
 
@@ -360,28 +370,29 @@ func docxToEditableHTML(docxPath string) (string, error) {
 
 	var out strings.Builder
 	inList := false
-	for _, b := range blocks {
+	for idx, b := range blocks {
 		inner := b.runs.String()
+		pAttr := fmt.Sprintf(` data-p="%d"`, idx)
 		if b.isLi {
 			if !inList {
 				out.WriteString("<ul>")
 				inList = true
 			}
-			out.WriteString("<li>")
+			out.WriteString("<li" + pAttr + ">")
 			out.WriteString(inner)
 			out.WriteString("</li>")
 			continue
 		}
 		flushList(&out, &inList)
 		if inner == "" {
-			out.WriteString("<p><br></p>")
+			out.WriteString("<p" + pAttr + "><br></p>")
 			continue
 		}
 		styleAttr := ""
 		if b.align != "" {
 			styleAttr = fmt.Sprintf(` style="text-align:%s"`, b.align)
 		}
-		out.WriteString("<" + b.tag + styleAttr + ">")
+		out.WriteString("<" + b.tag + pAttr + styleAttr + ">")
 		out.WriteString(inner)
 		out.WriteString("</" + b.tag + ">")
 	}
@@ -531,6 +542,309 @@ func htmlToDOCXPureGo(bodyHTML string, targetDOCXPath string) error {
 		}
 		if _, err := io.WriteString(w, content); err != nil {
 			return err
+		}
+	}
+	return zw.Close()
+}
+
+type htmlEditedBlock struct {
+	origIdx int
+	plain   string
+}
+
+var htmlEditedBlockRe = regexp.MustCompile(`(?is)<(h[1-3]|p|li|div)([^>]*)>(.*?)</(?:h[1-3]|p|li|div)>`)
+var htmlDataPRe = regexp.MustCompile(`data-p=["'](\d+)["']`)
+
+func parseEditedHTMLBlocks(bodyHTML string) []htmlEditedBlock {
+	matches := htmlEditedBlockRe.FindAllStringSubmatch(bodyHTML, -1)
+	if len(matches) == 0 {
+		plain := html.UnescapeString(htmlStripTagRe.ReplaceAllString(bodyHTML, ""))
+		if strings.TrimSpace(plain) == "" {
+			return nil
+		}
+		lines := strings.Split(plain, "\n")
+		out := make([]htmlEditedBlock, 0, len(lines))
+		for _, line := range lines {
+			out = append(out, htmlEditedBlock{origIdx: -1, plain: line})
+		}
+		return out
+	}
+
+	out := make([]htmlEditedBlock, 0, len(matches))
+	for _, m := range matches {
+		attrs := m[2]
+		inner := m[3]
+		origIdx := -1
+		if dp := htmlDataPRe.FindStringSubmatch(attrs); len(dp) > 1 {
+			if n, err := strconv.Atoi(dp[1]); err == nil {
+				origIdx = n
+			}
+		}
+		inner = strings.ReplaceAll(inner, "<br>", "\n")
+		inner = strings.ReplaceAll(inner, "<br/>", "\n")
+		inner = strings.ReplaceAll(inner, "&nbsp;", " ")
+		plain := html.UnescapeString(htmlStripTagRe.ReplaceAllString(inner, ""))
+		subLines := strings.Split(plain, "\n")
+		for i, line := range subLines {
+			idx := -1
+			if i == 0 {
+				idx = origIdx
+			}
+			out = append(out, htmlEditedBlock{origIdx: idx, plain: line})
+		}
+	}
+	return out
+}
+
+type xmlParaSpan struct {
+	start int
+	end   int
+	raw   string
+	plain string
+	open  string
+	pPr   string
+	rPr   string
+}
+
+var xmlPPrRe = regexp.MustCompile(`(?s)<w:pPr\b[^>]*>.*?</w:pPr>|<w:pPr\s*/>`)
+var xmlRPrRe = regexp.MustCompile(`(?s)<w:rPr\b[^>]*>.*?</w:rPr>`)
+var xmlWTRe = regexp.MustCompile(`(?s)<w:t\b[^>]*>(.*?)</w:t>`)
+
+func findDOCXParagraphSpans(docXML string) []xmlParaSpan {
+	var spans []xmlParaSpan
+	pos := 0
+	for pos < len(docXML) {
+		rel := strings.Index(docXML[pos:], "<w:p")
+		if rel < 0 {
+			break
+		}
+		start := pos + rel
+		after := start + len("<w:p")
+		if after >= len(docXML) {
+			break
+		}
+		ch := docXML[after]
+		if ch != '>' && ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' && ch != '/' {
+			pos = after
+			continue
+		}
+
+		// Kiểm tra self-closing <w:p .../>
+		gt := strings.IndexByte(docXML[after:], '>')
+		if gt < 0 {
+			break
+		}
+		tagEnd := after + gt + 1
+		if docXML[tagEnd-2] == '/' {
+			spans = append(spans, xmlParaSpan{
+				start: start,
+				end:   tagEnd,
+				raw:   docXML[start:tagEnd],
+				open:  "<w:p>",
+			})
+			pos = tagEnd
+			continue
+		}
+
+		// Tìm thẻ đóng </w:p> tương ứng (xử lý lồng nhau nếu có)
+		depth := 1
+		scan := tagEnd
+		endPos := -1
+		for scan < len(docXML) && depth > 0 {
+			nextOpen := strings.Index(docXML[scan:], "<w:p")
+			nextClose := strings.Index(docXML[scan:], "</w:p>")
+			if nextClose < 0 {
+				break
+			}
+			if nextOpen >= 0 && nextOpen < nextClose {
+				cand := scan + nextOpen
+				candAfter := cand + len("<w:p")
+				if candAfter < len(docXML) {
+					c := docXML[candAfter]
+					if c == '>' || c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+						cGt := strings.IndexByte(docXML[candAfter:], '>')
+						if cGt >= 0 && docXML[candAfter+cGt-1] != '/' {
+							depth++
+						}
+					}
+				}
+				scan = candAfter
+				continue
+			}
+			depth--
+			if depth == 0 {
+				endPos = scan + nextClose + len("</w:p>")
+				break
+			}
+			scan = scan + nextClose + len("</w:p>")
+		}
+		if endPos < 0 {
+			break
+		}
+
+		raw := docXML[start:endPos]
+		open := docXML[start:tagEnd]
+		pPr := xmlPPrRe.FindString(raw)
+		rPr := xmlRPrRe.FindString(raw)
+		var plainBuf strings.Builder
+		for _, tm := range xmlWTRe.FindAllStringSubmatch(raw, -1) {
+			if len(tm) > 1 {
+				plainBuf.WriteString(html.UnescapeString(tm[1]))
+			}
+		}
+
+		spans = append(spans, xmlParaSpan{
+			start: start,
+			end:   endPos,
+			raw:   raw,
+			plain: plainBuf.String(),
+			open:  open,
+			pPr:   pPr,
+			rPr:   rPr,
+		})
+		pos = endPos
+	}
+	return spans
+}
+
+func buildDOCXParagraphXML(openTag, pPr, rPr, plainText string) string {
+	if openTag == "" {
+		openTag = "<w:p>"
+	}
+	var esc bytes.Buffer
+	_ = xml.EscapeText(&esc, []byte(plainText))
+	var sb strings.Builder
+	sb.WriteString(openTag)
+	sb.WriteString(pPr)
+	if plainText != "" {
+		sb.WriteString("<w:r>")
+		sb.WriteString(rPr)
+		sb.WriteString(`<w:t xml:space="preserve">`)
+		sb.WriteString(esc.String())
+		sb.WriteString("</w:t></w:r>")
+	}
+	sb.WriteString("</w:p>")
+	return sb.String()
+}
+
+// patchDOCXInPlace cập nhật nội dung chữ trong word/document.xml nhưng giữ nguyên
+// toàn bộ font chữ, cỡ chữ, căn lề, đánh số và các file style/theme gốc của file DOCX.
+func patchDOCXInPlace(originalDOCXPath string, bodyHTML string, targetDOCXPath string) error {
+	zr, err := zip.OpenReader(originalDOCXPath)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+
+	var docXMLBytes []byte
+	for _, f := range zr.File {
+		if f.Name == "word/document.xml" {
+			rc, openErr := f.Open()
+			if openErr != nil {
+				return openErr
+			}
+			docXMLBytes, err = io.ReadAll(io.LimitReader(rc, 16<<20))
+			_ = rc.Close()
+			if err != nil {
+				return err
+			}
+			break
+		}
+	}
+	if len(docXMLBytes) == 0 {
+		return fmt.Errorf("không tìm thấy word/document.xml")
+	}
+
+	docXML := string(docXMLBytes)
+	spans := findDOCXParagraphSpans(docXML)
+	if len(spans) == 0 {
+		return fmt.Errorf("không tìm thấy đoạn văn trong word/document.xml")
+	}
+
+	blocks := parseEditedHTMLBlocks(bodyHTML)
+	if len(blocks) == 0 {
+		return fmt.Errorf("nội dung chỉnh sửa rỗng")
+	}
+
+	var newDocXML string
+	if strings.Contains(docXML, "<w:tbl") {
+		// Nếu tài liệu có bảng, chỉ cập nhật tại chỗ các đoạn có data-p khớp để giữ nguyên cấu trúc bảng.
+		blockByIdx := make(map[int]string, len(blocks))
+		for _, b := range blocks {
+			if b.origIdx >= 0 {
+				blockByIdx[b.origIdx] = b.plain
+			}
+		}
+		var out strings.Builder
+		cursor := 0
+		for idx, sp := range spans {
+			out.WriteString(docXML[cursor:sp.start])
+			if newPlain, ok := blockByIdx[idx]; ok && newPlain != sp.plain {
+				out.WriteString(buildDOCXParagraphXML(sp.open, sp.pPr, sp.rPr, newPlain))
+			} else {
+				out.WriteString(sp.raw)
+			}
+			cursor = sp.end
+		}
+		out.WriteString(docXML[cursor:])
+		newDocXML = out.String()
+	} else {
+		// Thay thế danh sách đoạn văn giữa đoạn đầu và đoạn cuối, giữ nguyên toàn bộ sectPr/header/footer/style.
+		defaultRPr := ""
+		for _, sp := range spans {
+			if sp.rPr != "" {
+				defaultRPr = sp.rPr
+			}
+		}
+
+		var bodyOut strings.Builder
+		bodyOut.WriteString(docXML[:spans[0].start])
+		lastRPr := defaultRPr
+		for _, b := range blocks {
+			if b.origIdx >= 0 && b.origIdx < len(spans) {
+				sp := spans[b.origIdx]
+				if sp.rPr != "" {
+					lastRPr = sp.rPr
+				}
+				if b.plain == sp.plain {
+					bodyOut.WriteString(sp.raw)
+				} else {
+					bodyOut.WriteString(buildDOCXParagraphXML(sp.open, sp.pPr, sp.rPr, b.plain))
+				}
+			} else {
+				bodyOut.WriteString(buildDOCXParagraphXML("<w:p>", "", lastRPr, b.plain))
+			}
+		}
+		bodyOut.WriteString(docXML[spans[len(spans)-1].end:])
+		newDocXML = bodyOut.String()
+	}
+
+	outFile, err := os.Create(targetDOCXPath)
+	if err != nil {
+		return err
+	}
+	defer outFile.Close()
+
+	zw := zip.NewWriter(outFile)
+	for _, f := range zr.File {
+		w, createErr := zw.Create(f.Name)
+		if createErr != nil {
+			return createErr
+		}
+		if f.Name == "word/document.xml" {
+			if _, writeErr := io.WriteString(w, newDocXML); writeErr != nil {
+				return writeErr
+			}
+			continue
+		}
+		rc, openErr := f.Open()
+		if openErr != nil {
+			return openErr
+		}
+		_, copyErr := io.Copy(w, rc)
+		_ = rc.Close()
+		if copyErr != nil {
+			return copyErr
 		}
 	}
 	return zw.Close()

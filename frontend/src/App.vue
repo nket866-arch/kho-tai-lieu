@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   createFolder,
   deleteDocument,
@@ -8,7 +8,8 @@ import {
   fetchFolders,
   fetchHealth,
   renameDocument,
-  renameFolder
+  renameFolder,
+  searchDocuments
 } from './api'
 import DocumentList from './components/DocumentList.vue'
 import FolderTree from './components/FolderTree.vue'
@@ -31,6 +32,11 @@ const selectedFolderId = ref(null)
 const selectedDocument = ref(null)
 const checkedIds = ref([])
 const searchQuery = ref('')
+const searchResults = ref([])
+const searching = ref(false)
+const searchError = ref('')
+let searchDebounceTimer = null
+let searchAbortController = null
 
 const pendingDelete = ref(null)
 const deleting = ref(false)
@@ -145,19 +151,80 @@ const uploadTargetLabel = computed(() => {
   return currentFolderTitle.value
 })
 
+const isSearchActive = computed(() => searchQuery.value.trim().length > 0)
+
 const filteredDocuments = computed(() => {
-  const q = searchQuery.value.trim().toLowerCase()
-  if (!q) return documents.value
-  return documents.value.filter((doc) =>
-    doc.display_name.toLowerCase().includes(q)
-  )
+  if (isSearchActive.value) {
+    return searchResults.value
+  }
+  return documents.value
 })
 
+const listLoading = computed(() =>
+  isSearchActive.value ? searching.value : documentsLoading.value
+)
+
+const listError = computed(() =>
+  isSearchActive.value ? searchError.value : documentsError.value
+)
+
 const emptyListMessage = computed(() => {
-  if (searchQuery.value.trim() && documents.value.length > 0) {
-    return 'Không tìm thấy tài liệu nào khớp với từ khóa lọc trong danh sách hiện tại.'
+  if (isSearchActive.value) {
+    return 'Không tìm thấy tài liệu nào có tên hoặc nội dung khớp từ khóa.'
   }
   return 'Thư mục này chưa có tài liệu nào.'
+})
+
+async function runContentSearch(queryText) {
+  const q = queryText.trim()
+  if (!q) {
+    searchResults.value = []
+    searchError.value = ''
+    searching.value = false
+    return
+  }
+
+  if (searchAbortController) {
+    searchAbortController.abort()
+  }
+  const controller = new AbortController()
+  searchAbortController = controller
+
+  searching.value = true
+  searchError.value = ''
+  try {
+    const res = await searchDocuments(q, selectedFolderId.value, controller.signal)
+    if (searchAbortController === controller) {
+      searchResults.value = res
+    }
+  } catch (err) {
+    if (err.name !== 'AbortError' && searchAbortController === controller) {
+      searchError.value = err.message || 'Lỗi khi tìm kiếm tài liệu'
+    }
+  } finally {
+    if (searchAbortController === controller) {
+      searching.value = false
+    }
+  }
+}
+
+watch(searchQuery, (newVal) => {
+  if (searchDebounceTimer) {
+    clearTimeout(searchDebounceTimer)
+  }
+  if (!newVal.trim()) {
+    if (searchAbortController) {
+      searchAbortController.abort()
+    }
+    searchResults.value = []
+    searchError.value = ''
+    searching.value = false
+    return
+  }
+  searching.value = true
+  searchDebounceTimer = setTimeout(() => {
+    runContentSearch(newVal)
+  }, 280)
 })
 
 const selectedDocFolderName = computed(() => {
@@ -556,8 +623,8 @@ onMounted(() => {
           :documents="filteredDocuments"
           :selected-document-id="selectedDocument?.id ?? null"
           :checked-ids="checkedIds"
-          :loading="documentsLoading"
-          :error="documentsError"
+          :loading="listLoading"
+          :error="listError"
           :empty-message="emptyListMessage"
           @select-document="handleSelectDocument"
           @toggle-check="handleToggleCheck"

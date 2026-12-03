@@ -115,6 +115,20 @@ func NewRouterWithStore(store Store, previewsDir string, frontendDistDir string)
 		writeJSON(w, http.StatusOK, docs)
 	})
 
+	mux.HandleFunc("GET /api/documents/search", func(w http.ResponseWriter, r *http.Request) {
+		q := strings.TrimSpace(r.URL.Query().Get("q"))
+		var folderID *string
+		if raw := strings.TrimSpace(r.URL.Query().Get("folder_id")); raw != "" {
+			folderID = &raw
+		}
+		results, err := store.SearchDocuments(r.Context(), q, folderID)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "không thể tìm kiếm tài liệu")
+			return
+		}
+		writeJSON(w, http.StatusOK, results)
+	})
+
 	mux.HandleFunc("POST /api/documents", func(w http.ResponseWriter, r *http.Request) {
 		handleUploadDocument(w, r, store)
 	})

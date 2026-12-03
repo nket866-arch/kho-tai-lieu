@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS documents (
 	storage_key TEXT NOT NULL,
 	file_type TEXT NOT NULL,
 	size_bytes INTEGER NOT NULL DEFAULT 0,
+	content_text TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL
 );
 `
@@ -56,6 +57,9 @@ func OpenDB(dbPath string) (*sql.DB, error) {
 		db.Close()
 		return nil, fmt.Errorf("tạo bảng: %w", err)
 	}
+
+	// Bổ sung cột content_text cho database cũ nếu chưa có.
+	_, _ = db.Exec(`ALTER TABLE documents ADD COLUMN content_text TEXT NOT NULL DEFAULT '';`)
 
 	return db, nil
 }

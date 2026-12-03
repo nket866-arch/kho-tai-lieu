@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // LocalStore lưu metadata bằng SQLite và file gốc trong data/uploads/.
@@ -58,11 +59,84 @@ func (s *LocalStore) CreateDocument(ctx context.Context, doc Document, localFile
 		}
 	}
 
+	if doc.ContentText == "" {
+		doc.ContentText = ExtractDocumentText(targetPath, doc.FileType)
+	}
+
 	if err := CreateDocument(ctx, s.db, doc); err != nil {
 		_ = os.Remove(targetPath)
 		return err
 	}
 	return nil
+}
+
+func (s *LocalStore) SearchDocuments(ctx context.Context, query string, folderID *string) ([]SearchResult, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return make([]SearchResult, 0), nil
+	}
+
+	sqlQuery := `
+		SELECT id, folder_id, display_name, storage_key, file_type, size_bytes, content_text, created_at
+		FROM documents
+	`
+	var args []any
+	if folderID != nil {
+		if *folderID == "root" {
+			sqlQuery += ` WHERE folder_id IS NULL`
+		} else {
+			sqlQuery += ` WHERE folder_id = ?`
+			args = append(args, *folderID)
+		}
+	}
+	sqlQuery += ` ORDER BY created_at DESC, display_name ASC`
+
+	rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var docs []Document
+	for rows.Next() {
+		var d Document
+		if err := rows.Scan(
+			&d.ID, &d.FolderID, &d.DisplayName, &d.StorageKey,
+			&d.FileType, &d.SizeBytes, &d.ContentText, &d.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		docs = append(docs, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	results := make([]SearchResult, 0)
+	for _, d := range docs {
+		if d.ContentText == "" {
+			if localPath, cleanup, openErr := s.OpenLocalFile(ctx, d); openErr == nil {
+				extracted := ExtractDocumentText(localPath, d.FileType)
+				cleanup()
+				if extracted == "" {
+					extracted = " "
+				}
+				d.ContentText = extracted
+				_, _ = s.db.ExecContext(ctx, `UPDATE documents SET content_text = ? WHERE id = ?`, extracted, d.ID)
+			}
+		}
+
+		if matched, matchType, snippet := MatchAndBuildSnippet(d, d.ContentText, q); matched {
+			d.ContentText = ""
+			results = append(results, SearchResult{
+				Document:  d,
+				MatchType: matchType,
+				Snippet:   snippet,
+			})
+		}
+	}
+
+	return results, nil
 }
 
 func (s *LocalStore) RenameDocument(ctx context.Context, id string, newName string) (Document, error) {

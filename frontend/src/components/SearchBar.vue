@@ -28,8 +28,8 @@ const emit = defineEmits(['update:modelValue'])
         :value="modelValue"
         type="search"
         class="search-input"
-        placeholder="Tìm theo tên tài liệu..."
-        aria-label="Tìm theo tên tài liệu"
+        placeholder="Tìm theo tên hoặc nội dung tài liệu..."
+        aria-label="Tìm theo tên hoặc nội dung tài liệu"
         @input="emit('update:modelValue', $event.target.value)"
       />
     </div>

@@ -305,6 +305,28 @@ func TestFolderAndDocumentFlow(t *testing.T) {
 	if renamedDoc.DisplayName != "Báo cáo quý 4.xlsx" {
 		t.Fatalf("tên tài liệu sau khi đổi không khớp: %+v", renamedDoc)
 	}
+
+	// 13. Kiểm tra tìm kiếm từ khóa bên trong nội dung tài liệu (có dấu và không dấu)
+	docxContentBytes := buildZipBytes(t, map[string]string{
+		"[Content_Types].xml": `<Types></Types>`,
+		"word/document.xml":   `<w:document><w:body><w:p><w:r><w:t>Tìm hiểu Thuyết hành vi trong dạy học của John B. Watson</w:t></w:r></w:p></w:body></w:document>`,
+	})
+	rec = doMultipartUpload(t, router, childFolder.ID, "bai-tap.docx", docxContentBytes)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload bai-tap.docx thất bại: %d %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/documents/search?q=thuyet+hanh+vi", nil)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("tìm kiếm nội dung thất bại: %d %s", rec.Code, rec.Body.String())
+	}
+	var searchResults []SearchResult
+	_ = json.Unmarshal(rec.Body.Bytes(), &searchResults)
+	if len(searchResults) != 1 || searchResults[0].DisplayName != "bai-tap.docx" || searchResults[0].MatchType != "content" || searchResults[0].Snippet == "" {
+		t.Fatalf("kết quả tìm kiếm nội dung không khớp: %+v", searchResults)
+	}
 }
 
 func buildZipBytes(t *testing.T, files map[string]string) []byte {

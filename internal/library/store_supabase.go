@@ -244,6 +244,77 @@ func (s *SupabaseStore) GetDocumentByID(ctx context.Context, id string) (Documen
 	return docs[0], nil
 }
 
+func (s *SupabaseStore) SearchDocuments(ctx context.Context, query string, folderID *string) ([]SearchResult, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return make([]SearchResult, 0), nil
+	}
+
+	path := "/rest/v1/documents?select=id,folder_id,display_name,storage_key,file_type,size_bytes,content_text,created_at&order=created_at.desc,display_name.asc"
+	if folderID != nil {
+		if *folderID == "root" {
+			path += "&folder_id=is.null"
+		} else {
+			path += "&folder_id=eq." + url.QueryEscape(*folderID)
+		}
+	}
+
+	req, err := s.newRequest(ctx, http.MethodGet, path, nil, "")
+	if err != nil {
+		return nil, err
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("supabase search docs status %d", resp.StatusCode)
+	}
+
+	docs := make([]Document, 0)
+	if err := json.NewDecoder(resp.Body).Decode(&docs); err != nil {
+		return nil, err
+	}
+
+	results := make([]SearchResult, 0)
+	for _, d := range docs {
+		if d.ContentText == "" {
+			if localPath, cleanup, openErr := s.OpenLocalFile(ctx, d); openErr == nil {
+				extracted := ExtractDocumentText(localPath, d.FileType)
+				cleanup()
+				if extracted == "" {
+					extracted = " "
+				}
+				d.ContentText = extracted
+				s.updateContentText(ctx, d.ID, extracted)
+			}
+		}
+
+		if matched, matchType, snippet := MatchAndBuildSnippet(d, d.ContentText, q); matched {
+			d.ContentText = ""
+			results = append(results, SearchResult{
+				Document:  d,
+				MatchType: matchType,
+				Snippet:   snippet,
+			})
+		}
+	}
+	return results, nil
+}
+
+func (s *SupabaseStore) updateContentText(ctx context.Context, id string, text string) {
+	payload, _ := json.Marshal(map[string]string{"content_text": text})
+	req, err := s.newRequest(ctx, http.MethodPatch, "/rest/v1/documents?id=eq."+url.QueryEscape(id), bytes.NewReader(payload), "application/json")
+	if err != nil {
+		return
+	}
+	resp, err := s.client.Do(req)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+}
+
 func (s *SupabaseStore) CreateDocument(ctx context.Context, doc Document, localFilePath string) error {
 	if doc.FolderID != nil {
 		exists, err := s.folderExists(ctx, *doc.FolderID)
@@ -253,6 +324,10 @@ func (s *SupabaseStore) CreateDocument(ctx context.Context, doc Document, localF
 		if !exists {
 			return ErrParentFolderNotFound
 		}
+	}
+
+	if doc.ContentText == "" {
+		doc.ContentText = ExtractDocumentText(localFilePath, doc.FileType)
 	}
 
 	f, err := os.Open(localFilePath)

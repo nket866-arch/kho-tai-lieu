@@ -14,8 +14,12 @@ create table if not exists public.documents (
   storage_key text not null,
   file_type text not null,
   size_bytes bigint not null default 0,
+  content_text text not null default '',
   created_at text not null
 );
+
+alter table public.documents
+add column if not exists content_text text not null default '';
 
 insert into storage.buckets (id, name, public)
 values ('uploads', 'uploads', false)

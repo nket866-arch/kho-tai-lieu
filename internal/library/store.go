@@ -10,6 +10,7 @@ type Store interface {
 	RenameFolder(ctx context.Context, id string, newName string) (Folder, error)
 
 	ListDocuments(ctx context.Context, folderID *string) ([]Document, error)
+	SearchDocuments(ctx context.Context, query string, folderID *string) ([]SearchResult, error)
 	GetDocumentByID(ctx context.Context, id string) (Document, error)
 	CreateDocument(ctx context.Context, doc Document, localFilePath string) error
 	RenameDocument(ctx context.Context, id string, newName string) (Document, error)

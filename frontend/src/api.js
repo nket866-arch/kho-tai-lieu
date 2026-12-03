@@ -66,6 +66,15 @@ export function fetchDocuments(folderId = null) {
   return requestJSON(`/api/documents${query}`)
 }
 
+export function searchDocuments(queryText, folderId = null, signal = undefined) {
+  const params = new URLSearchParams()
+  params.set('q', queryText)
+  if (folderId) {
+    params.set('folder_id', folderId)
+  }
+  return requestJSON(`/api/documents/search?${params.toString()}`, { signal })
+}
+
 export function fetchDocumentPreview(documentId, { sheet = '', signal } = {}) {
   const query = sheet ? `?sheet=${encodeURIComponent(sheet)}` : ''
   return requestJSON(`/api/documents/${encodeURIComponent(documentId)}/preview${query}`, {

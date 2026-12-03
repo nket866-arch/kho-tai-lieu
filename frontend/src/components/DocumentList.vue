@@ -203,6 +203,9 @@ function fileBadgeClass(fileType) {
                   {{ doc.display_name }}
                 </span>
               </div>
+              <div v-if="doc.snippet" class="doc-snippet" :title="doc.snippet">
+                {{ doc.snippet }}
+              </div>
             </td>
             <td class="col-size">{{ formatSize(doc.size_bytes) }}</td>
             <td class="col-date">{{ formatDate(doc.created_at) }}</td>

@@ -26,6 +26,7 @@ type Document struct {
 	StorageKey  string  `json:"storage_key"`
 	FileType    string  `json:"file_type"`
 	SizeBytes   int64   `json:"size_bytes"`
+	ContentText string  `json:"content_text,omitempty"`
 	CreatedAt   string  `json:"created_at"`
 }
 
@@ -111,9 +112,9 @@ func CreateDocument(ctx context.Context, db *sql.DB, doc Document) error {
 	}
 
 	_, err := db.ExecContext(ctx, `
-		INSERT INTO documents (id, folder_id, display_name, storage_key, file_type, size_bytes, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, doc.ID, doc.FolderID, doc.DisplayName, doc.StorageKey, doc.FileType, doc.SizeBytes, doc.CreatedAt)
+		INSERT INTO documents (id, folder_id, display_name, storage_key, file_type, size_bytes, content_text, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`, doc.ID, doc.FolderID, doc.DisplayName, doc.StorageKey, doc.FileType, doc.SizeBytes, doc.ContentText, doc.CreatedAt)
 	return err
 }
 

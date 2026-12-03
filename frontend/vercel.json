@@ -2,7 +2,7 @@
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "https://YOUR_RAILWAY_DOMAIN.up.railway.app/api/:path*"
+      "destination": "https://kho-tai-lieu-shn2.onrender.com/api/:path*"
     },
     {
       "source": "/(.*)",

@@ -14,6 +14,7 @@ import {
   searchDocuments,
   setWorkspaceId
 } from './api'
+import ConverterPanel from './components/ConverterPanel.vue'
 import DocumentList from './components/DocumentList.vue'
 import FolderTree from './components/FolderTree.vue'
 import PreviewPane from './components/PreviewPane.vue'
@@ -33,6 +34,7 @@ const documentsError = ref('')
 
 const selectedFolderId = ref(null)
 const selectedDocument = ref(null)
+const activeView = ref('library') // 'library' | 'converter'
 const checkedIds = ref([])
 const searchQuery = ref('')
 const searchResults = ref([])
@@ -333,6 +335,7 @@ async function loadDocuments(folderId) {
 }
 
 async function handleSelectFolder(folderId) {
+  activeView.value = 'library'
   selectedFolderId.value = folderId
   selectedDocument.value = null
   checkedIds.value = []
@@ -426,6 +429,18 @@ async function handleRenameDocument({ id, displayName }) {
     }
   } catch (err) {
     documentsError.value = err.message || 'Không thể đổi tên tài liệu'
+  }
+}
+
+function openConverterView() {
+  activeView.value = 'converter'
+  selectedDocument.value = null
+  mobileSidebarOpen.value = false
+}
+
+async function handleConvertedSaved(newDoc) {
+  if (newDoc) {
+    await loadDocuments(selectedFolderId.value)
   }
 }
 
@@ -604,15 +619,37 @@ onMounted(() => {
         </div>
         <FolderTree
           :folders="folders"
-          :selected-folder-id="selectedFolderId"
+          :selected-folder-id="activeView === 'library' ? selectedFolderId : '__none__'"
           :loading="foldersLoading"
           :error="foldersError"
           @select-folder="handleSelectFolder"
           @rename-folder="handleRenameFolder"
         />
+
+        <div class="sidebar-tools">
+          <div class="sidebar-section-label">Công cụ</div>
+          <button
+            type="button"
+            class="sidebar-tool-btn"
+            :class="{ active: activeView === 'converter' }"
+            @click="openConverterView"
+          >
+            <span class="tool-badge">⇄</span>
+            <span>Chuyển đổi PDF ⇄ DOCX</span>
+          </button>
+        </div>
       </aside>
 
       <main class="center-column">
+        <ConverterPanel
+          v-if="activeView === 'converter'"
+          :documents="documents"
+          :folders="folders"
+          :current-folder-id="selectedFolderId"
+          @back="activeView = 'library'"
+          @converted-saved="handleConvertedSaved"
+        />
+        <template v-else>
         <div class="center-header">
           <nav class="breadcrumbs" aria-label="Đường dẫn thư mục">
             <template v-for="(crumb, index) in breadcrumbs" :key="`${crumb.id}-${index}`">
@@ -743,6 +780,7 @@ onMounted(() => {
           :target-folder-label="uploadTargetLabel"
           @uploaded="handleDocumentUploaded"
         />
+        </template>
       </main>
 
       <div

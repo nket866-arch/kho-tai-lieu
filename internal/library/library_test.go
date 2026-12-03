@@ -553,3 +553,49 @@ func buildFlatePDF(t *testing.T, pageStreams []string) []byte {
 	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(offsets)+1, xrefOffset)
 	return buf.Bytes()
 }
+
+func TestConvertPDFToDOCXEndpoint(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "convert.sqlite3")
+	uploadsDir := t.TempDir()
+	previewsDir := t.TempDir()
+	db, err := OpenDB(dbPath)
+	if err != nil {
+		t.Fatalf("OpenDB: %v", err)
+	}
+	defer db.Close()
+
+	router := NewRouter(db, uploadsDir, previewsDir, filepath.Join(t.TempDir(), "missing-dist"))
+	pdfBytes := buildFlatePDF(t, []string{
+		"BT /F1 12 Tf 72 720 Td (Page one hello) Tj ET",
+		"BT /F1 12 Tf 72 720 Td (Page two world) Tj ET",
+	})
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("target", "docx")
+	_ = mw.WriteField("save_to_library", "true")
+	fw, err := mw.CreateFormFile("file", "sample.pdf")
+	if err != nil {
+		t.Fatalf("CreateFormFile: %v", err)
+	}
+	_, _ = fw.Write(pdfBytes)
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/convert", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/convert failed (%d): %s", rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		Document Document `json:"document"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode convert resp: %v", err)
+	}
+	if resp.Document.FileType != "DOCX" || resp.Document.DisplayName != "sample.docx" {
+		t.Fatalf("unexpected converted document: %+v", resp.Document)
+	}
+}

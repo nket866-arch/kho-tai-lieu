@@ -176,6 +176,10 @@ func NewRouterWithStore(store Store, previewsDir string, frontendDistDir string)
 		handleSaveDocumentContent(w, r, store, converter, extractWorkspaceID(r))
 	})
 
+	mux.HandleFunc("POST /api/convert", func(w http.ResponseWriter, r *http.Request) {
+		handleConvertDocument(w, r, store, converter, extractWorkspaceID(r))
+	})
+
 	mux.HandleFunc("PATCH /api/documents/{id}", func(w http.ResponseWriter, r *http.Request) {
 		ws := extractWorkspaceID(r)
 		id := strings.TrimSpace(r.PathValue("id"))

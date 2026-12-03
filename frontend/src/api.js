@@ -222,3 +222,44 @@ export function deleteDocumentsBulk(ids) {
     body: JSON.stringify({ ids })
   })
 }
+
+export async function convertDocument({ file = null, documentId = '', target, saveToLibrary = false, folderId = null }) {
+  const formData = new FormData()
+  formData.append('target', target)
+  formData.append('save_to_library', saveToLibrary ? 'true' : 'false')
+  if (folderId && folderId !== 'root') {
+    formData.append('folder_id', folderId)
+  }
+  if (documentId) {
+    formData.append('document_id', documentId)
+  } else if (file) {
+    formData.append('file', file)
+  }
+
+  const response = await fetch('/api/convert', {
+    method: 'POST',
+    headers: {
+      'X-Workspace-ID': getWorkspaceId()
+    },
+    body: formData
+  })
+
+  if (!response.ok) {
+    let payload = null
+    try {
+      payload = await response.json()
+    } catch {
+      payload = null
+    }
+    throw new Error(payload?.error || `Chuyển đổi thất bại (${response.status})`)
+  }
+
+  if (saveToLibrary) {
+    return response.json()
+  }
+
+  const blob = await response.blob()
+  const rawHeader = response.headers.get('X-Converted-Filename') || ''
+  let filename = rawHeader ? decodeURIComponent(rawHeader) : `tai-lieu-chuyen-doi.${target}`
+  return { blob, filename }
+}

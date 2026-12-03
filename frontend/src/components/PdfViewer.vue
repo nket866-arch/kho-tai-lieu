@@ -52,9 +52,27 @@
           >
             ▼
           </button>
+          <button
+            type="button"
+            class="pdfjs-tool-btn pdfjs-clear-btn"
+            title="Bỏ tìm kiếm"
+            aria-label="Bỏ tìm kiếm"
+            @click="emit('clear-search')"
+          >
+            ✕
+          </button>
         </template>
         <template v-else>
           <span class="pdfjs-match-empty">Không có lớp chữ khớp từ khóa</span>
+          <button
+            type="button"
+            class="pdfjs-tool-btn pdfjs-clear-btn"
+            title="Bỏ tìm kiếm"
+            aria-label="Bỏ tìm kiếm"
+            @click="emit('clear-search')"
+          >
+            ✕
+          </button>
         </template>
       </div>
     </div>
@@ -90,6 +108,8 @@ const props = defineProps({
     default: 0
   }
 })
+
+const emit = defineEmits(['clear-search'])
 
 const scrollerRef = ref(null)
 const pagesContainerRef = ref(null)
@@ -444,12 +464,32 @@ watch(
   }
 )
 
+function clearHighlights() {
+  const container = pagesContainerRef.value
+  if (container) {
+    const marks = container.querySelectorAll('.pdfjs-match-mark')
+    for (const mark of marks) {
+      const parent = mark.parentNode
+      if (parent) {
+        parent.replaceChild(document.createTextNode(mark.textContent || ''), mark)
+        parent.normalize()
+      }
+    }
+  }
+  matchGroups = []
+  totalMatches.value = 0
+  activeMatchIndex.value = 0
+}
+
 watch(
   () => props.searchQuery,
-  () => {
-    if (currentPdfDoc) {
-      renderAllPages(currentPdfDoc)
+  (newVal) => {
+    if (!currentPdfDoc) return
+    if (!(newVal || '').trim()) {
+      clearHighlights()
+      return
     }
+    renderAllPages(currentPdfDoc)
   }
 )
 

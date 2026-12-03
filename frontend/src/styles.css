@@ -2119,3 +2119,14 @@ body {
   padding: 7px 12px;
   font-size: 0.85rem;
 }
+
+.pdfjs-clear-btn {
+  color: #64748b;
+  margin-left: 2px;
+}
+
+.pdfjs-clear-btn:hover:not(:disabled) {
+  color: #dc2626;
+  border-color: #fca5a5;
+  background: #fef2f2;
+}

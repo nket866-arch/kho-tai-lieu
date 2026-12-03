@@ -765,6 +765,7 @@ onMounted(() => {
           :highlight-query="searchQuery"
           @close="closePreview"
           @delete-document="requestDeleteSingle"
+          @clear-search="searchQuery = ''"
         />
       </aside>
     </div>

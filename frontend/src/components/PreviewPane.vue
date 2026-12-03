@@ -18,7 +18,7 @@ const props = defineProps({
   }
 })
 
-const emit = defineEmits(['close', 'delete-document'])
+const emit = defineEmits(['close', 'delete-document', 'clear-search'])
 
 const loading = ref(false)
 const loadingText = ref('Đang tải...')
@@ -341,7 +341,7 @@ onBeforeUnmount(() => {
       <template v-else-if="preview">
         <!-- PDF / Converted Office PDF / Presentation -->
         <template v-if="preview.mode === 'pdf'">
-          <div v-if="preview.match_page > 0" class="preview-hint">
+          <div v-if="preview.match_page > 0 && highlightQuery.trim()" class="preview-hint">
             Đã mở tại <strong>trang {{ preview.match_page }}</strong>{{ preview.total_pages ? ` / ${preview.total_pages}` : '' }} chứa từ khóa "{{ highlightQuery.trim() }}".
           </div>
           <div v-else-if="preview.is_presentation" class="preview-hint">
@@ -353,6 +353,7 @@ onBeforeUnmount(() => {
               :src="preview.content_url"
               :search-query="highlightQuery"
               :match-page="preview.match_page || 0"
+              @clear-search="emit('clear-search')"
             />
           </div>
         </template>

@@ -1,5 +1,5 @@
 <script setup>
-import { ref } from 'vue'
+import { onBeforeUnmount, ref } from 'vue'
 import { uploadDocument } from '../api'
 
 const props = defineProps({
@@ -18,6 +18,33 @@ const emit = defineEmits(['uploaded'])
 const fileInputRef = ref(null)
 const isDragging = ref(false)
 const uploadQueue = ref([])
+const toasts = ref([])
+const toastTimers = new Map()
+
+function addToast(message) {
+  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+  toasts.value = [...toasts.value, { id, message }]
+  const timer = setTimeout(() => {
+    dismissToast(id)
+  }, 3500)
+  toastTimers.set(id, timer)
+}
+
+function dismissToast(id) {
+  const timer = toastTimers.get(id)
+  if (timer) {
+    clearTimeout(timer)
+    toastTimers.delete(id)
+  }
+  toasts.value = toasts.value.filter((t) => t.id !== id)
+}
+
+onBeforeUnmount(() => {
+  for (const timer of toastTimers.values()) {
+    clearTimeout(timer)
+  }
+  toastTimers.clear()
+})
 
 function openFilePicker() {
   fileInputRef.value?.click()
@@ -64,9 +91,9 @@ async function enqueueFiles(files) {
           reactiveItem.progress = percent
         }
       )
-      reactiveItem.progress = 100
-      reactiveItem.status = 'success'
+      uploadQueue.value = uploadQueue.value.filter((q) => q.key !== item.key)
       emit('uploaded', createdDoc)
+      addToast(`Đã tải lên "${item.name}"`)
     } catch (err) {
       reactiveItem.status = 'error'
       reactiveItem.error = err.message || 'Tải lên thất bại'
@@ -74,7 +101,7 @@ async function enqueueFiles(files) {
   }
 }
 
-function clearCompleted() {
+function clearErrors() {
   uploadQueue.value = uploadQueue.value.filter(
     (item) => item.status === 'uploading' || item.status === 'pending'
   )
@@ -122,8 +149,8 @@ defineExpose({ openFilePicker })
     <div v-if="uploadQueue.length > 0" class="upload-queue">
       <div class="upload-queue-header">
         <span>Tiến trình tải lên</span>
-        <button type="button" class="btn-link" @click="clearCompleted">
-          Xóa danh sách đã xong
+        <button type="button" class="btn-link" @click="clearErrors">
+          Đóng thông báo lỗi
         </button>
       </div>
 
@@ -137,9 +164,6 @@ defineExpose({ openFilePicker })
             <span v-else-if="item.status === 'pending'" class="upload-status">
               Đang chờ
             </span>
-            <span v-else-if="item.status === 'success'" class="upload-status ok">
-              Thành công
-            </span>
             <span v-else class="upload-status err">
               Lỗi: {{ item.error }}
             </span>
@@ -147,12 +171,29 @@ defineExpose({ openFilePicker })
           <div class="progress-track">
             <div
               class="progress-fill"
-              :class="{ err: item.status === 'error', ok: item.status === 'success' }"
+              :class="{ err: item.status === 'error' }"
               :style="{ width: `${item.progress}%` }"
             ></div>
           </div>
         </li>
       </ul>
     </div>
+
+    <Teleport to="body">
+      <div v-if="toasts.length > 0" class="toast-container" aria-live="polite">
+        <div v-for="toast in toasts" :key="toast.id" class="toast-item">
+          <span class="toast-icon" aria-hidden="true">✓</span>
+          <span class="toast-text">{{ toast.message }}</span>
+          <button
+            type="button"
+            class="toast-close"
+            aria-label="Đóng thông báo"
+            @click="dismissToast(toast.id)"
+          >
+            ✕
+          </button>
+        </div>
+      </div>
+    </Teleport>
   </section>
 </template>

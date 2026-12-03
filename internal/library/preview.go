@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -33,6 +35,8 @@ type PreviewResponse struct {
 	Converted      bool       `json:"converted,omitempty"`
 	Cached         bool       `json:"cached,omitempty"`
 	IsPresentation bool       `json:"is_presentation,omitempty"`
+	MatchPage      int        `json:"match_page,omitempty"`
+	TotalPages     int        `json:"total_pages,omitempty"`
 	Content        string     `json:"content,omitempty"`
 	IsMarkdown     bool       `json:"is_markdown,omitempty"`
 	TotalBytes     int64      `json:"total_bytes,omitempty"`
@@ -55,7 +59,7 @@ type ZipEntry struct {
 }
 
 // BuildPreview tạo dữ liệu xem trước phù hợp cho từng nhóm định dạng.
-func BuildPreview(ctx context.Context, converter *OfficeConverter, doc Document, filePath string, requestedSheet string) (PreviewResponse, error) {
+func BuildPreview(ctx context.Context, converter *OfficeConverter, doc Document, filePath string, requestedSheet string, searchQuery string) (PreviewResponse, error) {
 	if err := ValidateFileContent(filePath, doc.FileType); err != nil {
 		return PreviewResponse{}, err
 	}
@@ -63,10 +67,13 @@ func BuildPreview(ctx context.Context, converter *OfficeConverter, doc Document,
 	ft := strings.ToUpper(strings.TrimSpace(doc.FileType))
 	switch ft {
 	case "PDF":
+		matchPage, totalPages := findPDFMatchPage(filePath, doc.ContentText, searchQuery)
 		return PreviewResponse{
 			Mode:       "pdf",
 			ContentURL: fmt.Sprintf("/api/documents/%s/content", doc.ID),
 			MimeType:   "application/pdf",
+			MatchPage:  matchPage,
+			TotalPages: totalPages,
 		}, nil
 
 	case "JPG", "JPEG", "PNG", "WEBP", "GIF", "BMP":
@@ -107,16 +114,23 @@ func BuildPreview(ctx context.Context, converter *OfficeConverter, doc Document,
 		return readZipPreview(filePath)
 
 	case "DOCX", "DOC", "ODT", "RTF", "PPTX", "PPT", "ODP", "XLS", "ODS":
-		_, cached, err := converter.EnsurePDF(ctx, doc, filePath)
+		pdfPath, cached, err := converter.EnsurePDF(ctx, doc, filePath)
 		if err != nil {
 			return PreviewResponse{}, err
 		}
 		isPresentation := ft == "PPTX" || ft == "PPT" || ft == "ODP"
+		sourceText := doc.ContentText
+		if sourceText == "" {
+			sourceText = ExtractDocumentText(filePath, ft)
+		}
+		matchPage, totalPages := findPDFMatchPage(pdfPath, sourceText, searchQuery)
 		return PreviewResponse{
 			Mode:           "pdf",
 			Converted:      true,
 			Cached:         cached,
 			IsPresentation: isPresentation,
+			MatchPage:      matchPage,
+			TotalPages:     totalPages,
 			ContentURL:     fmt.Sprintf("/api/documents/%s/preview-pdf", doc.ID),
 			MimeType:       "application/pdf",
 		}, nil
@@ -477,4 +491,58 @@ func parseColumnIndex(cellRef string) (int, bool) {
 		return 0, false
 	}
 	return col - 1, true
+}
+
+var pdfPageTypeRe = regexp.MustCompile(`/Type\s*/Page\b`)
+
+func findPDFMatchPage(pdfPath string, fallbackText string, query string) (matchPage int, totalPages int) {
+	q := strings.TrimSpace(query)
+	if q == "" || pdfPath == "" {
+		return 0, 0
+	}
+
+	// 1. Dùng pdftotext nếu có (chính xác từng trang theo ký tự \f).
+	if pdftotextPath, err := exec.LookPath("pdftotext"); err == nil {
+		if out, runErr := exec.Command(pdftotextPath, "-enc", "UTF-8", "-q", pdfPath, "-").Output(); runErr == nil && len(out) > 0 {
+			pages := strings.Split(string(out), "\f")
+			if len(pages) > 1 && strings.TrimSpace(pages[len(pages)-1]) == "" {
+				pages = pages[:len(pages)-1]
+			}
+			totalPages = len(pages)
+			for i, pageText := range pages {
+				if containsFold(pageText, q) {
+					return i + 1, totalPages
+				}
+			}
+		}
+	}
+
+	// 2. Fallback: đếm số trang PDF và ước lượng vị trí trang theo chỉ số từ khóa trong văn bản.
+	if data, err := os.ReadFile(pdfPath); err == nil {
+		if len(data) > 16<<20 {
+			data = data[:16<<20]
+		}
+		totalPages = len(pdfPageTypeRe.FindAllIndex(data, -1))
+	}
+	if totalPages <= 0 {
+		totalPages = 1
+	}
+
+	if fallbackText == "" {
+		return 0, totalPages
+	}
+	idx, _ := findFoldRange(fallbackText, q)
+	if idx < 0 {
+		return 0, totalPages
+	}
+
+	ratio := float64(idx) / float64(len(fallbackText))
+	estimated := int(ratio*float64(totalPages)) + 1
+	if estimated < 1 {
+		estimated = 1
+	}
+	if estimated > totalPages {
+		estimated = totalPages
+	}
+	return estimated, totalPages
 }

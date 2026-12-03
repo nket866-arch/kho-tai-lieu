@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { fetchDocumentPreview, getDocumentDownloadUrl } from '../api'
 
 const props = defineProps({
@@ -10,6 +10,10 @@ const props = defineProps({
   folderName: {
     type: String,
     default: 'Thư mục gốc'
+  },
+  highlightQuery: {
+    type: String,
+    default: ''
   }
 })
 
@@ -78,6 +82,28 @@ function formatDate(isoString) {
   })
 }
 
+const previewShellRef = ref(null)
+
+const pdfViewerSrc = computed(() => {
+  if (!preview.value || preview.value.mode !== 'pdf') return ''
+  const base = preview.value.content_url
+  if (preview.value.match_page && preview.value.match_page > 0) {
+    return `${base}#page=${preview.value.match_page}`
+  }
+  return base
+})
+
+function scrollToFirstMatch() {
+  nextTick(() => {
+    const root = previewShellRef.value
+    if (!root) return
+    const target = root.querySelector('.search-highlight, .cell-match')
+    if (target) {
+      target.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    }
+  })
+}
+
 async function loadPreview(doc, sheet = '') {
   if (currentAbort) {
     currentAbort.abort()
@@ -100,10 +126,14 @@ async function loadPreview(doc, sheet = '') {
   try {
     const data = await fetchDocumentPreview(doc.id, {
       sheet,
+      query: props.highlightQuery,
       signal: controller.signal
     })
     if (seq !== requestSeq) return
     preview.value = data
+    if (props.highlightQuery.trim() && (data.mode === 'text' || data.mode === 'table')) {
+      scrollToFirstMatch()
+    }
   } catch (err) {
     if (err.name === 'AbortError' || seq !== requestSeq) return
     preview.value = null
@@ -131,6 +161,25 @@ watch(
 function selectSheet(sheetName) {
   if (!props.document || sheetName === preview.value?.active_sheet) return
   loadPreview(props.document, sheetName)
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+const highlightedTextHtml = computed(() => {
+  if (!preview.value?.content) return ''
+  const escaped = escapeHTML(preview.value.content)
+  const q = props.highlightQuery.trim()
+  if (!q) return escaped
+  const re = new RegExp(`(${escapeRegExp(escapeHTML(q))})`, 'gi')
+  return escaped.replace(re, '<mark class="search-highlight">$1</mark>')
+})
+
+function isCellMatch(cellValue) {
+  const q = props.highlightQuery.trim().toLowerCase()
+  if (!q || cellValue == null) return false
+  return String(cellValue).toLowerCase().includes(q)
 }
 
 function escapeHTML(str) {
@@ -228,7 +277,7 @@ onBeforeUnmount(() => {
   <div class="preview-pane" :class="{ 'is-expanded': expanded }">
     <div v-if="expanded" class="expanded-backdrop" @click="expanded = false"></div>
 
-    <div class="preview-shell" :class="{ 'expanded-modal': expanded }">
+    <div ref="previewShellRef" class="preview-shell" :class="{ 'expanded-modal': expanded }">
       <div class="preview-header">
         <h2>Xem trước</h2>
         <div class="preview-header-actions">
@@ -290,13 +339,16 @@ onBeforeUnmount(() => {
       <template v-else-if="preview">
         <!-- PDF / Converted Office PDF / Presentation -->
         <template v-if="preview.mode === 'pdf'">
-          <div v-if="preview.is_presentation" class="preview-hint">
+          <div v-if="preview.match_page > 0" class="preview-hint">
+            Đã mở tại <strong>trang {{ preview.match_page }}</strong>{{ preview.total_pages ? ` / ${preview.total_pages}` : '' }} chứa từ khóa "{{ highlightQuery.trim() }}".
+          </div>
+          <div v-else-if="preview.is_presentation" class="preview-hint">
             Trình chiếu PDF — dùng thanh điều hướng trang của trình xem để chuyển slide.
           </div>
           <div class="pdf-viewer-wrap">
             <iframe
-              :key="`${document.id}-${preview.content_url}`"
-              :src="preview.content_url"
+              :key="`${document.id}-${pdfViewerSrc}`"
+              :src="pdfViewerSrc"
               class="pdf-viewer"
               title="Xem trước PDF"
             ></iframe>
@@ -331,7 +383,13 @@ onBeforeUnmount(() => {
               <tbody>
                 <tr v-for="(row, rIdx) in preview.rows" :key="rIdx" :class="{ 'header-row': rIdx === 0 }">
                   <td class="row-num">{{ rIdx + 1 }}</td>
-                  <td v-for="(cell, cIdx) in row" :key="cIdx">{{ cell }}</td>
+                  <td
+                    v-for="(cell, cIdx) in row"
+                    :key="cIdx"
+                    :class="{ 'cell-match': isCellMatch(cell) }"
+                  >
+                    {{ cell }}
+                  </td>
                 </tr>
               </tbody>
             </table>
@@ -368,6 +426,7 @@ onBeforeUnmount(() => {
             class="markdown-preview-box"
             v-html="safeMarkdownHtml"
           ></div>
+          <pre v-else-if="highlightQuery.trim()" class="text-preview-box" v-html="highlightedTextHtml"></pre>
           <pre v-else class="text-preview-box">{{ preview.content }}</pre>
         </template>
 

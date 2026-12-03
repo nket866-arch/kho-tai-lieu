@@ -1799,3 +1799,17 @@ body {
   -webkit-box-orient: vertical;
   word-break: break-word;
 }
+
+/* Search Highlight inside Preview */
+.search-highlight {
+  background-color: #fef08a;
+  color: #0f172a;
+  padding: 1px 2px;
+  border-radius: 3px;
+}
+
+.sheet-table td.cell-match {
+  background-color: #fef08a;
+  font-weight: 600;
+  color: #0f172a;
+}

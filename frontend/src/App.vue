@@ -667,6 +667,7 @@ onMounted(() => {
         <PreviewPane
           :document="selectedDocument"
           :folder-name="selectedDocFolderName"
+          :highlight-query="searchQuery"
           @close="closePreview"
           @delete-document="requestDeleteSingle"
         />

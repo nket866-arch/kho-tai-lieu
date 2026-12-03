@@ -410,7 +410,8 @@ func handlePreviewDocument(w http.ResponseWriter, r *http.Request, store Store, 
 	defer cleanup()
 
 	sheet := strings.TrimSpace(r.URL.Query().Get("sheet"))
-	preview, err := BuildPreview(r.Context(), converter, doc, fullPath, sheet)
+	query := strings.TrimSpace(r.URL.Query().Get("q"))
+	preview, err := BuildPreview(r.Context(), converter, doc, fullPath, sheet, query)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrInvalidFileContent):

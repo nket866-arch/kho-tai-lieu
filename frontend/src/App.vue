@@ -2,14 +2,17 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   createFolder,
+  createNewWorkspaceId,
   deleteDocument,
   deleteDocumentsBulk,
   fetchDocuments,
   fetchFolders,
   fetchHealth,
+  getWorkspaceId,
   renameDocument,
   renameFolder,
-  searchDocuments
+  searchDocuments,
+  setWorkspaceId
 } from './api'
 import DocumentList from './components/DocumentList.vue'
 import FolderTree from './components/FolderTree.vue'
@@ -50,6 +53,59 @@ const createFolderError = ref('')
 const desktopSidebarOpen = ref(true)
 const mobileSidebarOpen = ref(false)
 const uploadPanelRef = ref(null)
+
+const workspaceId = ref(getWorkspaceId())
+const showWorkspaceModal = ref(false)
+const workspaceInput = ref(workspaceId.value)
+const workspaceError = ref('')
+const workspaceCopied = ref(false)
+
+function openWorkspaceModal() {
+  workspaceInput.value = workspaceId.value
+  workspaceError.value = ''
+  workspaceCopied.value = false
+  showWorkspaceModal.value = !showWorkspaceModal.value
+}
+
+async function copyWorkspaceLink() {
+  const url = new URL(window.location.href)
+  url.searchParams.set('kho', workspaceId.value)
+  try {
+    await navigator.clipboard.writeText(url.toString())
+    workspaceCopied.value = true
+    setTimeout(() => {
+      workspaceCopied.value = false
+    }, 2000)
+  } catch {
+    workspaceError.value = 'Không thể tự động sao chép, hãy copy mã kho thủ công.'
+  }
+}
+
+async function applyWorkspaceId() {
+  workspaceError.value = ''
+  try {
+    workspaceId.value = setWorkspaceId(workspaceInput.value)
+    showWorkspaceModal.value = false
+    selectedFolderId.value = null
+    selectedDocument.value = null
+    checkedIds.value = []
+    searchQuery.value = ''
+    await loadInitialData()
+  } catch (err) {
+    workspaceError.value = err.message
+  }
+}
+
+async function handleCreateNewWorkspace() {
+  workspaceId.value = createNewWorkspaceId()
+  workspaceInput.value = workspaceId.value
+  showWorkspaceModal.value = false
+  selectedFolderId.value = null
+  selectedDocument.value = null
+  checkedIds.value = []
+  searchQuery.value = ''
+  await loadInitialData()
+}
 
 const savedWidth = Number(localStorage.getItem('kho_preview_width'))
 const previewWidth = ref(
@@ -461,6 +517,45 @@ onMounted(() => {
       <SearchBar v-model="searchQuery" :scope-label="currentFolderTitle" />
 
       <div class="top-status-group">
+        <div class="workspace-menu-wrap">
+          <button
+            type="button"
+            class="btn-workspace"
+            title="Quản lý mã kho riêng của bạn"
+            @click="openWorkspaceModal"
+          >
+            Kho: {{ workspaceId.slice(0, 10) }}
+          </button>
+
+          <div v-if="showWorkspaceModal" class="workspace-popover">
+            <div class="workspace-popover-title">Mã kho riêng của bạn</div>
+            <p class="workspace-popover-desc">
+              Mỗi mã kho có dữ liệu tách biệt hoàn toàn. Lưu lại link hoặc mã này để mở đúng kho của bạn trên thiết bị khác.
+            </p>
+            <div class="workspace-popover-row">
+              <input
+                v-model="workspaceInput"
+                type="text"
+                class="text-input"
+                placeholder="Nhập mã kho..."
+                @keydown.enter.prevent="applyWorkspaceId"
+              />
+              <button type="button" class="btn-primary-teal" @click="applyWorkspaceId">
+                Mở
+              </button>
+            </div>
+            <p v-if="workspaceError" class="form-error">{{ workspaceError }}</p>
+            <div class="workspace-popover-actions">
+              <button type="button" class="btn-secondary" @click="copyWorkspaceLink">
+                {{ workspaceCopied ? 'Đã sao chép link!' : 'Sao chép link kho' }}
+              </button>
+              <button type="button" class="btn-secondary" @click="handleCreateNewWorkspace">
+                Tạo kho mới
+              </button>
+            </div>
+          </div>
+        </div>
+
         <span class="status-pill" :class="{ ok: healthOk, err: !healthOk }" :title="healthStatus">
           <span class="status-dot"></span>
           {{ healthStatus }}

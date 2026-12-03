@@ -11,6 +11,7 @@ import (
 const schemaSQL = `
 CREATE TABLE IF NOT EXISTS folders (
 	id TEXT PRIMARY KEY,
+	workspace_id TEXT NOT NULL DEFAULT 'default',
 	name TEXT NOT NULL,
 	parent_id TEXT REFERENCES folders(id) ON DELETE CASCADE,
 	created_at TEXT NOT NULL
@@ -18,6 +19,7 @@ CREATE TABLE IF NOT EXISTS folders (
 
 CREATE TABLE IF NOT EXISTS documents (
 	id TEXT PRIMARY KEY,
+	workspace_id TEXT NOT NULL DEFAULT 'default',
 	folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL,
 	display_name TEXT NOT NULL,
 	storage_key TEXT NOT NULL,
@@ -58,8 +60,12 @@ func OpenDB(dbPath string) (*sql.DB, error) {
 		return nil, fmt.Errorf("tạo bảng: %w", err)
 	}
 
-	// Bổ sung cột content_text cho database cũ nếu chưa có.
+	// Bổ sung cột cho database cũ nếu chưa có.
 	_, _ = db.Exec(`ALTER TABLE documents ADD COLUMN content_text TEXT NOT NULL DEFAULT '';`)
+	_, _ = db.Exec(`ALTER TABLE folders ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'default';`)
+	_, _ = db.Exec(`ALTER TABLE documents ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'default';`)
+	_, _ = db.Exec(`UPDATE folders SET workspace_id = 'default' WHERE workspace_id = '';`)
+	_, _ = db.Exec(`UPDATE documents SET workspace_id = 'default' WHERE workspace_id = '';`)
 
 	return db, nil
 }

@@ -223,6 +223,7 @@ func TestFolderAndDocumentFlow(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(uploadsDir, corruptKey), []byte("PK-corrupt-42-bytes"), 0o644)
 	_ = CreateDocument(t.Context(), db, Document{
 		ID:          "corrupt-doc-1",
+		WorkspaceID: "default",
 		FolderID:    &childFolder.ID,
 		DisplayName: "hong.docx",
 		StorageKey:  corruptKey,
@@ -326,6 +327,17 @@ func TestFolderAndDocumentFlow(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &searchResults)
 	if len(searchResults) != 1 || searchResults[0].DisplayName != "bai-tap.docx" || searchResults[0].MatchType != "content" || searchResults[0].Snippet == "" {
 		t.Fatalf("kết quả tìm kiếm nội dung không khớp: %+v", searchResults)
+	}
+
+	// 14. Kiểm tra tách biệt dữ liệu giữa các workspace (mã kho riêng)
+	req = httptest.NewRequest(http.MethodGet, "/api/documents", nil)
+	req.Header.Set("X-Workspace-ID", "kho-khac-123")
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	var otherDocs []Document
+	_ = json.Unmarshal(rec.Body.Bytes(), &otherDocs)
+	if len(otherDocs) != 0 {
+		t.Fatalf("kỳ vọng workspace khác không thấy tài liệu của default, nhận được %d", len(otherDocs))
 	}
 }
 

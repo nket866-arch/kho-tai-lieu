@@ -1813,3 +1813,76 @@ body {
   font-weight: 600;
   color: #0f172a;
 }
+
+/* Private Workspace Key Popover */
+.workspace-menu-wrap {
+  position: relative;
+}
+
+.btn-workspace {
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background-color: #f8fafc;
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-workspace:hover {
+  background-color: var(--teal-50);
+  border-color: var(--teal-700);
+  color: var(--teal-700);
+}
+
+.workspace-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: 310px;
+  background-color: #ffffff;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px;
+  box-shadow: 0 14px 32px rgba(15, 23, 42, 0.14);
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.workspace-popover-title {
+  font-weight: 700;
+  font-size: 0.9rem;
+  color: var(--text-primary);
+}
+
+.workspace-popover-desc {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.workspace-popover-row {
+  display: flex;
+  gap: 6px;
+}
+
+.workspace-popover-row .text-input {
+  min-width: 0;
+  font-size: 0.8rem;
+}
+
+.workspace-popover-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.workspace-popover-actions .btn-secondary {
+  flex: 1;
+  font-size: 0.78rem;
+  padding: 6px 8px;
+}

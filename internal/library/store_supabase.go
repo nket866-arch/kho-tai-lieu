@@ -66,8 +66,9 @@ func (s *SupabaseStore) Ping(ctx context.Context) error {
 	return nil
 }
 
-func (s *SupabaseStore) ListFolders(ctx context.Context) ([]Folder, error) {
-	req, err := s.newRequest(ctx, http.MethodGet, "/rest/v1/folders?select=id,name,parent_id,created_at&order=name.asc,created_at.asc", nil, "")
+func (s *SupabaseStore) ListFolders(ctx context.Context, workspaceID string) ([]Folder, error) {
+	path := "/rest/v1/folders?select=id,workspace_id,name,parent_id,created_at&workspace_id=eq." + url.QueryEscape(workspaceID) + "&order=name.asc,created_at.asc"
+	req, err := s.newRequest(ctx, http.MethodGet, path, nil, "")
 	if err != nil {
 		return nil, err
 	}
@@ -86,8 +87,8 @@ func (s *SupabaseStore) ListFolders(ctx context.Context) ([]Folder, error) {
 	return folders, nil
 }
 
-func (s *SupabaseStore) folderExists(ctx context.Context, id string) (bool, error) {
-	path := "/rest/v1/folders?select=id&id=eq." + url.QueryEscape(id) + "&limit=1"
+func (s *SupabaseStore) folderExists(ctx context.Context, workspaceID string, id string) (bool, error) {
+	path := "/rest/v1/folders?select=id&id=eq." + url.QueryEscape(id) + "&workspace_id=eq." + url.QueryEscape(workspaceID) + "&limit=1"
 	req, err := s.newRequest(ctx, http.MethodGet, path, nil, "")
 	if err != nil {
 		return false, err
@@ -109,7 +110,7 @@ func (s *SupabaseStore) folderExists(ctx context.Context, id string) (bool, erro
 	return len(items) > 0, nil
 }
 
-func (s *SupabaseStore) CreateFolder(ctx context.Context, name string, parentID *string) (Folder, error) {
+func (s *SupabaseStore) CreateFolder(ctx context.Context, workspaceID string, name string, parentID *string) (Folder, error) {
 	trimmedName := strings.TrimSpace(name)
 	if trimmedName == "" {
 		return Folder{}, ErrInvalidFolderName
@@ -119,7 +120,7 @@ func (s *SupabaseStore) CreateFolder(ctx context.Context, name string, parentID 
 	if parentID != nil {
 		trimmedParent := strings.TrimSpace(*parentID)
 		if trimmedParent != "" && trimmedParent != "root" {
-			exists, err := s.folderExists(ctx, trimmedParent)
+			exists, err := s.folderExists(ctx, workspaceID, trimmedParent)
 			if err != nil {
 				return Folder{}, err
 			}
@@ -135,10 +136,11 @@ func (s *SupabaseStore) CreateFolder(ctx context.Context, name string, parentID 
 		return Folder{}, err
 	}
 	folder := Folder{
-		ID:        id,
-		Name:      trimmedName,
-		ParentID:  normalizedParent,
-		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+		ID:          id,
+		WorkspaceID: workspaceID,
+		Name:        trimmedName,
+		ParentID:    normalizedParent,
+		CreatedAt:   time.Now().UTC().Format(time.RFC3339),
 	}
 
 	payload, _ := json.Marshal(folder)
@@ -158,7 +160,7 @@ func (s *SupabaseStore) CreateFolder(ctx context.Context, name string, parentID 
 	return folder, nil
 }
 
-func (s *SupabaseStore) RenameFolder(ctx context.Context, id string, newName string) (Folder, error) {
+func (s *SupabaseStore) RenameFolder(ctx context.Context, workspaceID string, id string, newName string) (Folder, error) {
 	trimmedID := strings.TrimSpace(id)
 	if trimmedID == "" {
 		return Folder{}, ErrFolderNotFound
@@ -169,7 +171,8 @@ func (s *SupabaseStore) RenameFolder(ctx context.Context, id string, newName str
 	}
 
 	payload, _ := json.Marshal(map[string]string{"name": trimmedName})
-	req, err := s.newRequest(ctx, http.MethodPatch, "/rest/v1/folders?id=eq."+url.QueryEscape(trimmedID), bytes.NewReader(payload), "application/json")
+	path := "/rest/v1/folders?id=eq." + url.QueryEscape(trimmedID) + "&workspace_id=eq." + url.QueryEscape(workspaceID)
+	req, err := s.newRequest(ctx, http.MethodPatch, path, bytes.NewReader(payload), "application/json")
 	if err != nil {
 		return Folder{}, err
 	}
@@ -192,8 +195,8 @@ func (s *SupabaseStore) RenameFolder(ctx context.Context, id string, newName str
 	return updated[0], nil
 }
 
-func (s *SupabaseStore) ListDocuments(ctx context.Context, folderID *string) ([]Document, error) {
-	path := "/rest/v1/documents?select=id,folder_id,display_name,storage_key,file_type,size_bytes,created_at&order=created_at.desc,display_name.asc"
+func (s *SupabaseStore) ListDocuments(ctx context.Context, workspaceID string, folderID *string) ([]Document, error) {
+	path := "/rest/v1/documents?select=id,workspace_id,folder_id,display_name,storage_key,file_type,size_bytes,created_at&workspace_id=eq." + url.QueryEscape(workspaceID) + "&order=created_at.desc,display_name.asc"
 	if folderID != nil {
 		if *folderID == "root" {
 			path += "&folder_id=is.null"
@@ -220,8 +223,8 @@ func (s *SupabaseStore) ListDocuments(ctx context.Context, folderID *string) ([]
 	return docs, nil
 }
 
-func (s *SupabaseStore) GetDocumentByID(ctx context.Context, id string) (Document, error) {
-	path := "/rest/v1/documents?select=id,folder_id,display_name,storage_key,file_type,size_bytes,created_at&id=eq." + url.QueryEscape(id) + "&limit=1"
+func (s *SupabaseStore) GetDocumentByID(ctx context.Context, workspaceID string, id string) (Document, error) {
+	path := "/rest/v1/documents?select=id,workspace_id,folder_id,display_name,storage_key,file_type,size_bytes,created_at&id=eq." + url.QueryEscape(id) + "&workspace_id=eq." + url.QueryEscape(workspaceID) + "&limit=1"
 	req, err := s.newRequest(ctx, http.MethodGet, path, nil, "")
 	if err != nil {
 		return Document{}, err
@@ -244,13 +247,13 @@ func (s *SupabaseStore) GetDocumentByID(ctx context.Context, id string) (Documen
 	return docs[0], nil
 }
 
-func (s *SupabaseStore) SearchDocuments(ctx context.Context, query string, folderID *string) ([]SearchResult, error) {
+func (s *SupabaseStore) SearchDocuments(ctx context.Context, workspaceID string, query string, folderID *string) ([]SearchResult, error) {
 	q := strings.TrimSpace(query)
 	if q == "" {
 		return make([]SearchResult, 0), nil
 	}
 
-	path := "/rest/v1/documents?select=id,folder_id,display_name,storage_key,file_type,size_bytes,content_text,created_at&order=created_at.desc,display_name.asc"
+	path := "/rest/v1/documents?select=id,workspace_id,folder_id,display_name,storage_key,file_type,size_bytes,content_text,created_at&workspace_id=eq." + url.QueryEscape(workspaceID) + "&order=created_at.desc,display_name.asc"
 	if folderID != nil {
 		if *folderID == "root" {
 			path += "&folder_id=is.null"
@@ -287,7 +290,7 @@ func (s *SupabaseStore) SearchDocuments(ctx context.Context, query string, folde
 					extracted = " "
 				}
 				d.ContentText = extracted
-				s.updateContentText(ctx, d.ID, extracted)
+				s.updateContentText(ctx, workspaceID, d.ID, extracted)
 			}
 		}
 
@@ -303,9 +306,10 @@ func (s *SupabaseStore) SearchDocuments(ctx context.Context, query string, folde
 	return results, nil
 }
 
-func (s *SupabaseStore) updateContentText(ctx context.Context, id string, text string) {
+func (s *SupabaseStore) updateContentText(ctx context.Context, workspaceID string, id string, text string) {
 	payload, _ := json.Marshal(map[string]string{"content_text": text})
-	req, err := s.newRequest(ctx, http.MethodPatch, "/rest/v1/documents?id=eq."+url.QueryEscape(id), bytes.NewReader(payload), "application/json")
+	path := "/rest/v1/documents?id=eq." + url.QueryEscape(id) + "&workspace_id=eq." + url.QueryEscape(workspaceID)
+	req, err := s.newRequest(ctx, http.MethodPatch, path, bytes.NewReader(payload), "application/json")
 	if err != nil {
 		return
 	}
@@ -317,7 +321,7 @@ func (s *SupabaseStore) updateContentText(ctx context.Context, id string, text s
 
 func (s *SupabaseStore) CreateDocument(ctx context.Context, doc Document, localFilePath string) error {
 	if doc.FolderID != nil {
-		exists, err := s.folderExists(ctx, *doc.FolderID)
+		exists, err := s.folderExists(ctx, doc.WorkspaceID, *doc.FolderID)
 		if err != nil {
 			return err
 		}
@@ -373,7 +377,7 @@ func (s *SupabaseStore) CreateDocument(ctx context.Context, doc Document, localF
 	return nil
 }
 
-func (s *SupabaseStore) RenameDocument(ctx context.Context, id string, newName string) (Document, error) {
+func (s *SupabaseStore) RenameDocument(ctx context.Context, workspaceID string, id string, newName string) (Document, error) {
 	trimmedID := strings.TrimSpace(id)
 	if trimmedID == "" {
 		return Document{}, sql.ErrNoRows
@@ -384,7 +388,8 @@ func (s *SupabaseStore) RenameDocument(ctx context.Context, id string, newName s
 	}
 
 	payload, _ := json.Marshal(map[string]string{"display_name": trimmedName})
-	req, err := s.newRequest(ctx, http.MethodPatch, "/rest/v1/documents?id=eq."+url.QueryEscape(trimmedID), bytes.NewReader(payload), "application/json")
+	path := "/rest/v1/documents?id=eq." + url.QueryEscape(trimmedID) + "&workspace_id=eq." + url.QueryEscape(workspaceID)
+	req, err := s.newRequest(ctx, http.MethodPatch, path, bytes.NewReader(payload), "application/json")
 	if err != nil {
 		return Document{}, err
 	}
@@ -407,13 +412,14 @@ func (s *SupabaseStore) RenameDocument(ctx context.Context, id string, newName s
 	return updated[0], nil
 }
 
-func (s *SupabaseStore) DeleteDocument(ctx context.Context, id string) error {
-	doc, err := s.GetDocumentByID(ctx, id)
+func (s *SupabaseStore) DeleteDocument(ctx context.Context, workspaceID string, id string) error {
+	doc, err := s.GetDocumentByID(ctx, workspaceID, id)
 	if err != nil {
 		return err
 	}
 
-	req, err := s.newRequest(ctx, http.MethodDelete, "/rest/v1/documents?id=eq."+url.QueryEscape(doc.ID), nil, "")
+	path := "/rest/v1/documents?id=eq." + url.QueryEscape(doc.ID) + "&workspace_id=eq." + url.QueryEscape(workspaceID)
+	req, err := s.newRequest(ctx, http.MethodDelete, path, nil, "")
 	if err != nil {
 		return err
 	}

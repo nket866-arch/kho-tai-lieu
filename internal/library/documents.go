@@ -21,6 +21,7 @@ var (
 // Document đại diện cho một tài liệu được lưu metadata trong SQLite.
 type Document struct {
 	ID          string  `json:"id"`
+	WorkspaceID string  `json:"workspace_id,omitempty"`
 	FolderID    *string `json:"folder_id"`
 	DisplayName string  `json:"display_name"`
 	StorageKey  string  `json:"storage_key"`
@@ -30,18 +31,19 @@ type Document struct {
 	CreatedAt   string  `json:"created_at"`
 }
 
-// ListDocuments đọc danh sách tài liệu từ SQLite.
-func ListDocuments(ctx context.Context, db *sql.DB, folderID *string) ([]Document, error) {
+// ListDocuments đọc danh sách tài liệu từ SQLite theo workspace.
+func ListDocuments(ctx context.Context, db *sql.DB, workspaceID string, folderID *string) ([]Document, error) {
 	query := `
-		SELECT id, folder_id, display_name, storage_key, file_type, size_bytes, created_at
+		SELECT id, workspace_id, folder_id, display_name, storage_key, file_type, size_bytes, created_at
 		FROM documents
+		WHERE workspace_id = ?
 	`
-	var args []any
+	args := []any{workspaceID}
 	if folderID != nil {
 		if *folderID == "root" {
-			query += ` WHERE folder_id IS NULL`
+			query += ` AND folder_id IS NULL`
 		} else {
-			query += ` WHERE folder_id = ?`
+			query += ` AND folder_id = ?`
 			args = append(args, *folderID)
 		}
 	}
@@ -58,6 +60,7 @@ func ListDocuments(ctx context.Context, db *sql.DB, folderID *string) ([]Documen
 		var d Document
 		if err := rows.Scan(
 			&d.ID,
+			&d.WorkspaceID,
 			&d.FolderID,
 			&d.DisplayName,
 			&d.StorageKey,
@@ -76,15 +79,16 @@ func ListDocuments(ctx context.Context, db *sql.DB, folderID *string) ([]Documen
 	return docs, nil
 }
 
-// GetDocumentByID tra cứu một tài liệu theo ID từ SQLite.
-func GetDocumentByID(ctx context.Context, db *sql.DB, id string) (Document, error) {
+// GetDocumentByID tra cứu một tài liệu theo ID và workspace từ SQLite.
+func GetDocumentByID(ctx context.Context, db *sql.DB, workspaceID string, id string) (Document, error) {
 	var d Document
 	err := db.QueryRowContext(ctx, `
-		SELECT id, folder_id, display_name, storage_key, file_type, size_bytes, created_at
+		SELECT id, workspace_id, folder_id, display_name, storage_key, file_type, size_bytes, created_at
 		FROM documents
-		WHERE id = ?
-	`, id).Scan(
+		WHERE id = ? AND workspace_id = ?
+	`, id, workspaceID).Scan(
 		&d.ID,
+		&d.WorkspaceID,
 		&d.FolderID,
 		&d.DisplayName,
 		&d.StorageKey,
@@ -102,7 +106,7 @@ func GetDocumentByID(ctx context.Context, db *sql.DB, id string) (Document, erro
 func CreateDocument(ctx context.Context, db *sql.DB, doc Document) error {
 	if doc.FolderID != nil {
 		var exists int
-		err := db.QueryRowContext(ctx, `SELECT 1 FROM folders WHERE id = ?`, *doc.FolderID).Scan(&exists)
+		err := db.QueryRowContext(ctx, `SELECT 1 FROM folders WHERE id = ? AND workspace_id = ?`, *doc.FolderID, doc.WorkspaceID).Scan(&exists)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrParentFolderNotFound
 		}
@@ -112,20 +116,20 @@ func CreateDocument(ctx context.Context, db *sql.DB, doc Document) error {
 	}
 
 	_, err := db.ExecContext(ctx, `
-		INSERT INTO documents (id, folder_id, display_name, storage_key, file_type, size_bytes, content_text, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`, doc.ID, doc.FolderID, doc.DisplayName, doc.StorageKey, doc.FileType, doc.SizeBytes, doc.ContentText, doc.CreatedAt)
+		INSERT INTO documents (id, workspace_id, folder_id, display_name, storage_key, file_type, size_bytes, content_text, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, doc.ID, doc.WorkspaceID, doc.FolderID, doc.DisplayName, doc.StorageKey, doc.FileType, doc.SizeBytes, doc.ContentText, doc.CreatedAt)
 	return err
 }
 
 // DeleteDocument xóa metadata tài liệu trong SQLite cùng file gốc và bản PDF xem trước (nếu có).
-func DeleteDocument(ctx context.Context, db *sql.DB, uploadsDir string, previewsDir string, id string) error {
-	doc, err := GetDocumentByID(ctx, db, id)
+func DeleteDocument(ctx context.Context, db *sql.DB, uploadsDir string, previewsDir string, workspaceID string, id string) error {
+	doc, err := GetDocumentByID(ctx, db, workspaceID, id)
 	if err != nil {
 		return err
 	}
 
-	if _, err := db.ExecContext(ctx, `DELETE FROM documents WHERE id = ?`, doc.ID); err != nil {
+	if _, err := db.ExecContext(ctx, `DELETE FROM documents WHERE id = ? AND workspace_id = ?`, doc.ID, workspaceID); err != nil {
 		return err
 	}
 
@@ -149,7 +153,7 @@ func DeleteDocument(ctx context.Context, db *sql.DB, uploadsDir string, previews
 }
 
 // RenameDocument đổi tên hiển thị của tài liệu trong SQLite (giữ nguyên file gốc và storage_key).
-func RenameDocument(ctx context.Context, db *sql.DB, id string, newName string) (Document, error) {
+func RenameDocument(ctx context.Context, db *sql.DB, workspaceID string, id string, newName string) (Document, error) {
 	trimmedID := strings.TrimSpace(id)
 	if trimmedID == "" {
 		return Document{}, sql.ErrNoRows
@@ -159,7 +163,7 @@ func RenameDocument(ctx context.Context, db *sql.DB, id string, newName string) 
 		return Document{}, ErrInvalidDocumentName
 	}
 
-	res, err := db.ExecContext(ctx, `UPDATE documents SET display_name = ? WHERE id = ?`, trimmedName, trimmedID)
+	res, err := db.ExecContext(ctx, `UPDATE documents SET display_name = ? WHERE id = ? AND workspace_id = ?`, trimmedName, trimmedID, workspaceID)
 	if err != nil {
 		return Document{}, err
 	}
@@ -171,7 +175,7 @@ func RenameDocument(ctx context.Context, db *sql.DB, id string, newName string) 
 		return Document{}, sql.ErrNoRows
 	}
 
-	return GetDocumentByID(ctx, db, trimmedID)
+	return GetDocumentByID(ctx, db, workspaceID, trimmedID)
 }
 
 var allowedExtensions = map[string]string{

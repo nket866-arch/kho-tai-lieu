@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -21,6 +22,19 @@ type createFolderRequest struct {
 
 type bulkDeleteDocumentsRequest struct {
 	IDs []string `json:"ids"`
+}
+
+var workspaceIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
+func extractWorkspaceID(r *http.Request) string {
+	raw := strings.TrimSpace(r.Header.Get("X-Workspace-ID"))
+	if raw == "" {
+		raw = strings.TrimSpace(r.URL.Query().Get("kho"))
+	}
+	if workspaceIDRe.MatchString(raw) {
+		return raw
+	}
+	return "default"
 }
 
 // NewRouter đăng ký các route API với LocalStore (SQLite + đĩa cục bộ).
@@ -45,7 +59,8 @@ func NewRouterWithStore(store Store, previewsDir string, frontendDistDir string)
 	})
 
 	mux.HandleFunc("GET /api/folders", func(w http.ResponseWriter, r *http.Request) {
-		folders, err := store.ListFolders(r.Context())
+		ws := extractWorkspaceID(r)
+		folders, err := store.ListFolders(r.Context(), ws)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "không thể đọc danh sách thư mục")
 			return
@@ -54,13 +69,14 @@ func NewRouterWithStore(store Store, previewsDir string, frontendDistDir string)
 	})
 
 	mux.HandleFunc("POST /api/folders", func(w http.ResponseWriter, r *http.Request) {
+		ws := extractWorkspaceID(r)
 		var req createFolderRequest
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "dữ liệu yêu cầu không hợp lệ")
 			return
 		}
 
-		folder, err := store.CreateFolder(r.Context(), req.Name, req.ParentID)
+		folder, err := store.CreateFolder(r.Context(), ws, req.Name, req.ParentID)
 		if err != nil {
 			switch {
 			case errors.Is(err, ErrInvalidFolderName):
@@ -77,6 +93,7 @@ func NewRouterWithStore(store Store, previewsDir string, frontendDistDir string)
 	})
 
 	mux.HandleFunc("PATCH /api/folders/{id}", func(w http.ResponseWriter, r *http.Request) {
+		ws := extractWorkspaceID(r)
 		id := strings.TrimSpace(r.PathValue("id"))
 		var req struct {
 			Name string `json:"name"`
@@ -86,7 +103,7 @@ func NewRouterWithStore(store Store, previewsDir string, frontendDistDir string)
 			return
 		}
 
-		folder, err := store.RenameFolder(r.Context(), id, req.Name)
+		folder, err := store.RenameFolder(r.Context(), ws, id, req.Name)
 		if err != nil {
 			switch {
 			case errors.Is(err, ErrInvalidFolderName):
@@ -103,11 +120,12 @@ func NewRouterWithStore(store Store, previewsDir string, frontendDistDir string)
 	})
 
 	mux.HandleFunc("GET /api/documents", func(w http.ResponseWriter, r *http.Request) {
+		ws := extractWorkspaceID(r)
 		var folderID *string
 		if raw := strings.TrimSpace(r.URL.Query().Get("folder_id")); raw != "" {
 			folderID = &raw
 		}
-		docs, err := store.ListDocuments(r.Context(), folderID)
+		docs, err := store.ListDocuments(r.Context(), ws, folderID)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "không thể đọc danh sách tài liệu")
 			return
@@ -116,12 +134,13 @@ func NewRouterWithStore(store Store, previewsDir string, frontendDistDir string)
 	})
 
 	mux.HandleFunc("GET /api/documents/search", func(w http.ResponseWriter, r *http.Request) {
+		ws := extractWorkspaceID(r)
 		q := strings.TrimSpace(r.URL.Query().Get("q"))
 		var folderID *string
 		if raw := strings.TrimSpace(r.URL.Query().Get("folder_id")); raw != "" {
 			folderID = &raw
 		}
-		results, err := store.SearchDocuments(r.Context(), q, folderID)
+		results, err := store.SearchDocuments(r.Context(), ws, q, folderID)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "không thể tìm kiếm tài liệu")
 			return
@@ -130,26 +149,27 @@ func NewRouterWithStore(store Store, previewsDir string, frontendDistDir string)
 	})
 
 	mux.HandleFunc("POST /api/documents", func(w http.ResponseWriter, r *http.Request) {
-		handleUploadDocument(w, r, store)
+		handleUploadDocument(w, r, store, extractWorkspaceID(r))
 	})
 
 	mux.HandleFunc("GET /api/documents/{id}/preview", func(w http.ResponseWriter, r *http.Request) {
-		handlePreviewDocument(w, r, store, converter)
+		handlePreviewDocument(w, r, store, converter, extractWorkspaceID(r))
 	})
 
 	mux.HandleFunc("GET /api/documents/{id}/preview-pdf", func(w http.ResponseWriter, r *http.Request) {
-		servePreviewPDF(w, r, store, converter)
+		servePreviewPDF(w, r, store, converter, extractWorkspaceID(r))
 	})
 
 	mux.HandleFunc("GET /api/documents/{id}/content", func(w http.ResponseWriter, r *http.Request) {
-		serveDocumentFile(w, r, store, false)
+		serveDocumentFile(w, r, store, extractWorkspaceID(r), false)
 	})
 
 	mux.HandleFunc("GET /api/documents/{id}/download", func(w http.ResponseWriter, r *http.Request) {
-		serveDocumentFile(w, r, store, true)
+		serveDocumentFile(w, r, store, extractWorkspaceID(r), true)
 	})
 
 	mux.HandleFunc("PATCH /api/documents/{id}", func(w http.ResponseWriter, r *http.Request) {
+		ws := extractWorkspaceID(r)
 		id := strings.TrimSpace(r.PathValue("id"))
 		var req struct {
 			DisplayName string `json:"display_name"`
@@ -164,7 +184,7 @@ func NewRouterWithStore(store Store, previewsDir string, frontendDistDir string)
 			targetName = req.Name
 		}
 
-		doc, err := store.RenameDocument(r.Context(), id, targetName)
+		doc, err := store.RenameDocument(r.Context(), ws, id, targetName)
 		if err != nil {
 			switch {
 			case errors.Is(err, ErrInvalidDocumentName):
@@ -181,12 +201,13 @@ func NewRouterWithStore(store Store, previewsDir string, frontendDistDir string)
 	})
 
 	mux.HandleFunc("DELETE /api/documents/{id}", func(w http.ResponseWriter, r *http.Request) {
+		ws := extractWorkspaceID(r)
 		id := strings.TrimSpace(r.PathValue("id"))
 		if id == "" {
 			writeJSONError(w, http.StatusBadRequest, "thiếu mã tài liệu")
 			return
 		}
-		err := store.DeleteDocument(r.Context(), id)
+		err := store.DeleteDocument(r.Context(), ws, id)
 		if errors.Is(err, sql.ErrNoRows) {
 			writeJSONError(w, http.StatusNotFound, "không tìm thấy tài liệu")
 			return
@@ -202,6 +223,7 @@ func NewRouterWithStore(store Store, previewsDir string, frontendDistDir string)
 	})
 
 	mux.HandleFunc("POST /api/documents/bulk-delete", func(w http.ResponseWriter, r *http.Request) {
+		ws := extractWorkspaceID(r)
 		var req bulkDeleteDocumentsRequest
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "dữ liệu yêu cầu không hợp lệ")
@@ -216,7 +238,7 @@ func NewRouterWithStore(store Store, previewsDir string, frontendDistDir string)
 				continue
 			}
 			seen[id] = true
-			err := store.DeleteDocument(r.Context(), id)
+			err := store.DeleteDocument(r.Context(), ws, id)
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
 			}
@@ -249,7 +271,7 @@ func NewRouterWithStore(store Store, previewsDir string, frontendDistDir string)
 
 const maxUploadBytes = 100 << 20 // 100 MB
 
-func handleUploadDocument(w http.ResponseWriter, r *http.Request, store Store) {
+func handleUploadDocument(w http.ResponseWriter, r *http.Request, store Store, workspaceID string) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes+1<<20)
 	reader, err := r.MultipartReader()
 	if err != nil {
@@ -354,6 +376,7 @@ func handleUploadDocument(w http.ResponseWriter, r *http.Request, store Store) {
 
 			doc = Document{
 				ID:          docID,
+				WorkspaceID: workspaceID,
 				DisplayName: displayName,
 				StorageKey:  storageKey,
 				FileType:    fileType,
@@ -385,14 +408,14 @@ func handleUploadDocument(w http.ResponseWriter, r *http.Request, store Store) {
 	writeJSON(w, http.StatusCreated, doc)
 }
 
-func handlePreviewDocument(w http.ResponseWriter, r *http.Request, store Store, converter *OfficeConverter) {
+func handlePreviewDocument(w http.ResponseWriter, r *http.Request, store Store, converter *OfficeConverter, workspaceID string) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
 		writeJSONError(w, http.StatusBadRequest, "thiếu mã tài liệu")
 		return
 	}
 
-	doc, err := store.GetDocumentByID(r.Context(), id)
+	doc, err := store.GetDocumentByID(r.Context(), workspaceID, id)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeJSONError(w, http.StatusNotFound, "không tìm thấy tài liệu")
 		return
@@ -426,17 +449,25 @@ func handlePreviewDocument(w http.ResponseWriter, r *http.Request, store Store, 
 		return
 	}
 
+	if preview.ContentURL != "" {
+		sep := "?"
+		if strings.Contains(preview.ContentURL, "?") {
+			sep = "&"
+		}
+		preview.ContentURL = preview.ContentURL + sep + "kho=" + url.QueryEscape(workspaceID)
+	}
+
 	writeJSON(w, http.StatusOK, preview)
 }
 
-func servePreviewPDF(w http.ResponseWriter, r *http.Request, store Store, converter *OfficeConverter) {
+func servePreviewPDF(w http.ResponseWriter, r *http.Request, store Store, converter *OfficeConverter, workspaceID string) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
 		writeJSONError(w, http.StatusBadRequest, "thiếu mã tài liệu")
 		return
 	}
 
-	doc, err := store.GetDocumentByID(r.Context(), id)
+	doc, err := store.GetDocumentByID(r.Context(), workspaceID, id)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeJSONError(w, http.StatusNotFound, "không tìm thấy tài liệu")
 		return
@@ -476,14 +507,14 @@ func servePreviewPDF(w http.ResponseWriter, r *http.Request, store Store, conver
 	http.ServeFile(w, r, pdfPath)
 }
 
-func serveDocumentFile(w http.ResponseWriter, r *http.Request, store Store, asAttachment bool) {
+func serveDocumentFile(w http.ResponseWriter, r *http.Request, store Store, workspaceID string, asAttachment bool) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
 		writeJSONError(w, http.StatusBadRequest, "thiếu mã tài liệu")
 		return
 	}
 
-	doc, err := store.GetDocumentByID(r.Context(), id)
+	doc, err := store.GetDocumentByID(r.Context(), workspaceID, id)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeJSONError(w, http.StatusNotFound, "không tìm thấy tài liệu")
 		return

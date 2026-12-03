@@ -2,13 +2,18 @@
 
 create table if not exists public.folders (
   id text primary key,
+  workspace_id text not null default '',
   name text not null,
   parent_id text references public.folders(id) on delete cascade,
   created_at text not null
 );
 
+alter table public.folders
+add column if not exists workspace_id text not null default '';
+
 create table if not exists public.documents (
   id text primary key,
+  workspace_id text not null default '',
   folder_id text references public.folders(id) on delete set null,
   display_name text not null,
   storage_key text not null,
@@ -20,6 +25,9 @@ create table if not exists public.documents (
 
 alter table public.documents
 add column if not exists content_text text not null default '';
+
+alter table public.documents
+add column if not exists workspace_id text not null default '';
 
 insert into storage.buckets (id, name, public)
 values ('uploads', 'uploads', false)

@@ -1,8 +1,57 @@
+const WORKSPACE_STORAGE_KEY = 'kho_workspace_id'
+const WORKSPACE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/
+
+function generateWorkspaceId() {
+  const bytes = new Uint8Array(8)
+  crypto.getRandomValues(bytes)
+  return 'kho-' + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+function isLocalHost() {
+  const host = window.location.hostname
+  return host === '127.0.0.1' || host === 'localhost'
+}
+
+export function getWorkspaceId() {
+  const params = new URLSearchParams(window.location.search)
+  const fromUrl = (params.get('kho') || '').trim()
+  if (WORKSPACE_ID_RE.test(fromUrl)) {
+    localStorage.setItem(WORKSPACE_STORAGE_KEY, fromUrl)
+    return fromUrl
+  }
+
+  const saved = (localStorage.getItem(WORKSPACE_STORAGE_KEY) || '').trim()
+  if (WORKSPACE_ID_RE.test(saved)) {
+    return saved
+  }
+
+  const initial = isLocalHost() ? 'default' : generateWorkspaceId()
+  localStorage.setItem(WORKSPACE_STORAGE_KEY, initial)
+  return initial
+}
+
+export function setWorkspaceId(nextId) {
+  const trimmed = (nextId || '').trim()
+  if (!WORKSPACE_ID_RE.test(trimmed)) {
+    throw new Error('Mã kho chỉ gồm chữ, số, dấu gạch ngang hoặc gạch dưới (1–64 ký tự)')
+  }
+  localStorage.setItem(WORKSPACE_STORAGE_KEY, trimmed)
+  const url = new URL(window.location.href)
+  url.searchParams.set('kho', trimmed)
+  window.history.replaceState({}, '', url.toString())
+  return trimmed
+}
+
+export function createNewWorkspaceId() {
+  return setWorkspaceId(generateWorkspaceId())
+}
+
 async function requestJSON(url, options = {}) {
   const response = await fetch(url, {
     ...options,
     headers: {
       Accept: 'application/json',
+      'X-Workspace-ID': getWorkspaceId(),
       ...(options.headers || {})
     }
   })
@@ -89,6 +138,7 @@ export function uploadDocument(file, folderId = null, onProgress = null) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
     xhr.open('POST', '/api/documents')
+    xhr.setRequestHeader('X-Workspace-ID', getWorkspaceId())
 
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable && typeof onProgress === 'function') {
@@ -126,11 +176,11 @@ export function uploadDocument(file, folderId = null, onProgress = null) {
 }
 
 export function getDocumentContentUrl(documentId) {
-  return `/api/documents/${encodeURIComponent(documentId)}/content`
+  return `/api/documents/${encodeURIComponent(documentId)}/content?kho=${encodeURIComponent(getWorkspaceId())}`
 }
 
 export function getDocumentDownloadUrl(documentId) {
-  return `/api/documents/${encodeURIComponent(documentId)}/download`
+  return `/api/documents/${encodeURIComponent(documentId)}/download?kho=${encodeURIComponent(getWorkspaceId())}`
 }
 
 export function deleteDocument(documentId) {

@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/zlib"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -597,5 +599,156 @@ func TestConvertPDFToDOCXEndpoint(t *testing.T) {
 	}
 	if resp.Document.FileType != "DOCX" || resp.Document.DisplayName != "sample.docx" {
 		t.Fatalf("unexpected converted document: %+v", resp.Document)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestSupabaseStoreRetriesTransientErrors(t *testing.T) {
+	var pingAttempts atomic.Int32
+	var listAttempts atomic.Int32
+	var uploadAttempts atomic.Int32
+	var insertAttempts atomic.Int32
+
+	store := NewSupabaseStore("https://mock.supabase.local", "test-service-key", "uploads", t.TempDir())
+	store.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/rest/v1/folders"):
+			if strings.Contains(r.URL.RawQuery, "limit=1") {
+				n := pingAttempts.Add(1)
+				if n < 3 {
+					rec.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = rec.WriteString(`{"message":"database waking up"}`)
+					return rec.Result(), nil
+				}
+				rec.Header().Set("Content-Type", "application/json")
+				_, _ = rec.WriteString(`[]`)
+				return rec.Result(), nil
+			}
+			n := listAttempts.Add(1)
+			if n == 1 {
+				rec.WriteHeader(http.StatusBadGateway)
+				return rec.Result(), nil
+			}
+			rec.Header().Set("Content-Type", "application/json")
+			_, _ = rec.WriteString(`[{"id":"f1","workspace_id":"ws1","name":"Docs","parent_id":null,"created_at":"2026-12-11T00:00:00Z"}]`)
+
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/storage/v1/object/uploads/"):
+			n := uploadAttempts.Add(1)
+			bodyBytes, _ := io.ReadAll(r.Body)
+			if string(bodyBytes) != "hello-retry" {
+				t.Fatalf("upload body bị mất khi retry: %q", string(bodyBytes))
+			}
+			if n == 1 {
+				rec.WriteHeader(http.StatusGatewayTimeout)
+				return rec.Result(), nil
+			}
+			rec.WriteHeader(http.StatusOK)
+			_, _ = rec.WriteString(`{"Key":"uploads/doc1.txt"}`)
+
+		case r.Method == http.MethodPost && r.URL.Path == "/rest/v1/documents":
+			n := insertAttempts.Add(1)
+			if n == 1 {
+				rec.WriteHeader(http.StatusServiceUnavailable)
+				return rec.Result(), nil
+			}
+			rec.WriteHeader(http.StatusCreated)
+
+		default:
+			rec.WriteHeader(http.StatusNotFound)
+		}
+		return rec.Result(), nil
+	})
+	ctx := context.Background()
+
+	if err := store.Ping(ctx); err != nil {
+		t.Fatalf("Ping phải thành công sau retry: %v", err)
+	}
+	if pingAttempts.Load() != 3 {
+		t.Fatalf("kỳ vọng Ping thử 3 lần, thực tế %d", pingAttempts.Load())
+	}
+
+	folders, err := store.ListFolders(ctx, "ws1")
+	if err != nil {
+		t.Fatalf("ListFolders phải thành công sau retry: %v", err)
+	}
+	if len(folders) != 1 || folders[0].ID != "f1" {
+		t.Fatalf("kết quả ListFolders không khớp: %+v", folders)
+	}
+
+	tmpPath := filepath.Join(t.TempDir(), "doc1.txt")
+	if err := os.WriteFile(tmpPath, []byte("hello-retry"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	err = store.CreateDocument(ctx, Document{
+		ID:          "doc1",
+		WorkspaceID: "ws1",
+		DisplayName: "doc1.txt",
+		StorageKey:  "doc1.txt",
+		FileType:    "TXT",
+		SizeBytes:   11,
+		CreatedAt:   "2026-12-11T00:00:00Z",
+	}, tmpPath)
+	if err != nil {
+		t.Fatalf("CreateDocument phải thành công sau retry: %v", err)
+	}
+	if uploadAttempts.Load() != 2 || insertAttempts.Load() != 2 {
+		t.Fatalf("kỳ vọng upload=2 và insert=2, thực tế upload=%d insert=%d", uploadAttempts.Load(), insertAttempts.Load())
+	}
+}
+
+func TestDOCXReadingTimesNewRomanAndEditOriginalFont(t *testing.T) {
+	docxBytes := buildZipBytes(t, map[string]string{
+		"[Content_Types].xml": `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>`,
+		"word/styles.xml":     `<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/></w:rPr></w:rPrDefault></w:docDefaults></w:styles>`,
+		"word/document.xml":   `<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="24"/></w:rPr><w:t>Van ban goc Arial</w:t></w:r></w:p></w:body></w:document>`,
+	})
+	srcPath := filepath.Join(t.TempDir(), "orig.docx")
+	if err := os.WriteFile(srcPath, docxBytes, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	// 1. Khi chỉnh sửa: trích xuất đúng kiểu chữ gốc của văn bản (Calibri mặc định, Arial trên run)
+	htmlOut, defaultFont, err := docxToEditableHTML(srcPath)
+	if err != nil {
+		t.Fatalf("docxToEditableHTML: %v", err)
+	}
+	if defaultFont != "Calibri" {
+		t.Fatalf("kỳ vọng font mặc định gốc 'Calibri', nhận được %q", defaultFont)
+	}
+	if !strings.Contains(htmlOut, "font-family:'Arial'") || !strings.Contains(htmlOut, "font-size:12pt") {
+		t.Fatalf("kỳ vọng HTML chỉnh sửa giữ font gốc Arial và 12pt, nhận được: %s", htmlOut)
+	}
+
+	// 2. Khi chuẩn bị bản đọc PDF: bản tạm chuẩn hóa về Times New Roman, còn file gốc giữ nguyên Arial/Calibri
+	normPath, cleanup, err := prepareReadingDOCXWithTimesNewRoman(srcPath)
+	if err != nil {
+		t.Fatalf("prepareReadingDOCXWithTimesNewRoman: %v", err)
+	}
+	defer cleanup()
+
+	normReader, err := zip.OpenReader(normPath)
+	if err != nil {
+		t.Fatalf("open normalized zip: %v", err)
+	}
+	defer normReader.Close()
+
+	normDocXML, ok := readZipEntryBytes(&normReader.Reader, "word/document.xml", 4<<20)
+	if !ok || !strings.Contains(string(normDocXML), `Times New Roman`) || strings.Contains(string(normDocXML), `w:ascii="Arial"`) {
+		t.Fatalf("kỳ vọng bản đọc chuẩn hóa sang Times New Roman, nhận được: %s", string(normDocXML))
+	}
+	normStylesXML, ok := readZipEntryBytes(&normReader.Reader, "word/styles.xml", 4<<20)
+	if !ok || !strings.Contains(string(normStylesXML), `Times New Roman`) || strings.Contains(string(normStylesXML), `Calibri`) {
+		t.Fatalf("kỳ vọng styles.xml bản đọc chuẩn hóa sang Times New Roman, nhận được: %s", string(normStylesXML))
+	}
+
+	origAfter, _ := os.ReadFile(srcPath)
+	if !bytes.Equal(origAfter, docxBytes) {
+		t.Fatalf("file gốc không được phép bị thay đổi khi tạo bản đọc")
 	}
 }

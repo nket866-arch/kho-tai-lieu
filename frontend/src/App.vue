@@ -292,45 +292,100 @@ const selectedDocFolderName = computed(() => {
   return folderMap.value.get(selectedDocument.value.folder_id)?.name || 'Không rõ'
 })
 
+let initialLoadSeq = 0
+
+function startPageLoader(initial) {
+  window.__khoPageLoader?.start?.(initial)
+}
+
+function bumpPageLoader(minProgress) {
+  window.__khoPageLoader?.bump?.(minProgress)
+}
+
+function donePageLoader() {
+  window.__khoPageLoader?.done?.()
+}
+
+async function loadFolders(seq = initialLoadSeq) {
+  foldersLoading.value = true
+  foldersError.value = ''
+  try {
+    const data = await fetchFolders()
+    if (seq === initialLoadSeq) {
+      folders.value = data
+    }
+  } catch (err) {
+    if (seq === initialLoadSeq) {
+      foldersError.value = err.message
+    }
+  } finally {
+    if (seq === initialLoadSeq) {
+      foldersLoading.value = false
+    }
+  }
+}
+
 async function loadInitialData() {
+  const seq = ++initialLoadSeq
+  startPageLoader(0.28)
+  healthOk.value = false
+  healthStatus.value = 'Đang kiểm tra kết nối...'
   foldersLoading.value = true
   documentsLoading.value = true
   foldersError.value = ''
   documentsError.value = ''
 
   try {
-    const health = await fetchHealth()
+    const health = await fetchHealth({
+      retries: 3,
+      onRetry: () => {
+        if (seq === initialLoadSeq) {
+          healthStatus.value = 'Đang đánh thức máy chủ / CSDL...'
+          bumpPageLoader(0.45)
+        }
+      }
+    })
+    if (seq !== initialLoadSeq) return
     healthOk.value = health?.status === 'ok'
     healthStatus.value = healthOk.value ? 'Sẵn sàng' : 'Chưa rõ'
   } catch (err) {
+    if (seq !== initialLoadSeq) return
     healthOk.value = false
     healthStatus.value = `Lỗi: ${err.message}`
   }
 
+  bumpPageLoader(0.65)
   try {
-    folders.value = await fetchFolders()
-  } catch (err) {
-    foldersError.value = err.message
+    await Promise.all([
+      loadFolders(seq),
+      loadDocuments(selectedFolderId.value, seq)
+    ])
   } finally {
-    foldersLoading.value = false
+    if (seq === initialLoadSeq) {
+      donePageLoader()
+    }
   }
-
-  await loadDocuments(selectedFolderId.value)
 }
 
-async function loadDocuments(folderId) {
+async function loadDocuments(folderId, seq = initialLoadSeq) {
   documentsLoading.value = true
   documentsError.value = ''
   try {
-    documents.value = await fetchDocuments(folderId)
+    const data = await fetchDocuments(folderId)
+    if (seq === initialLoadSeq) {
+      documents.value = data
+    }
   } catch (err) {
+    if (seq !== initialLoadSeq) return
     documentsError.value = err.message
     if (err instanceof TypeError || /failed to fetch/i.test(err.message)) {
       healthOk.value = false
       healthStatus.value = 'Mất kết nối'
     }
   } finally {
-    documentsLoading.value = false
+    if (seq === initialLoadSeq) {
+      documentsLoading.value = false
+    }
   }
 }
 
@@ -343,7 +398,12 @@ async function handleSelectFolder(folderId) {
   deleteError.value = ''
   searchQuery.value = ''
   mobileSidebarOpen.value = false
-  await loadDocuments(folderId)
+  startPageLoader(0.35)
+  try {
+    await loadDocuments(folderId)
+  } finally {
+    donePageLoader()
+  }
 }
 
 function handleToggleCheck(docId) {

@@ -1,6 +1,7 @@
 package library
 
 import (
+	"archive/zip"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -97,7 +99,15 @@ func (c *OfficeConverter) EnsurePDF(ctx context.Context, doc Document, sourcePat
 		return "", false, ctx.Err()
 	}
 
-	convErr := runLibreOfficeConvert(ctx, sofficePath, sourcePath, pdfPath)
+	convertSourcePath := sourcePath
+	if strings.EqualFold(doc.FileType, "DOCX") || strings.EqualFold(filepath.Ext(sourcePath), ".docx") {
+		if normPath, cleanupNorm, normErr := prepareReadingDOCXWithTimesNewRoman(sourcePath); normErr == nil {
+			convertSourcePath = normPath
+			defer cleanupNorm()
+		}
+	}
+
+	convErr := runLibreOfficeConvert(ctx, sofficePath, convertSourcePath, pdfPath)
 	if convErr != nil {
 		call.err = convErr
 		return "", false, convErr
@@ -222,4 +232,110 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	return out.Close()
+}
+
+var (
+	reDOCXRFontsTag    = regexp.MustCompile(`<w:rFonts\b[^>]*/?>`)
+	reDOCXStylesOpen   = regexp.MustCompile(`<w:styles\b[^>]*>`)
+	reDOCXDocDefaults  = regexp.MustCompile(`(?s)<w:docDefaults>.*?</w:docDefaults>`)
+	reDOCXRPrDefault   = regexp.MustCompile(`(?s)<w:rPrDefault>.*?</w:rPrDefault>`)
+	reDOCXThemeTypefac = regexp.MustCompile(`(<a:(?:latin|ea|cs)\b[^>]*\btypeface=)"[^"]*"`)
+)
+
+const timesNewRomanRFonts = `<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman" w:eastAsia="Times New Roman"/>`
+
+func normalizeDOCXFontsXML(partName string, content string) string {
+	switch {
+	case partName == "word/theme/theme1.xml":
+		return reDOCXThemeTypefac.ReplaceAllString(content, `${1}"Times New Roman"`)
+	case partName == "word/styles.xml":
+		updated := reDOCXRFontsTag.ReplaceAllString(content, timesNewRomanRFonts)
+		if !reDOCXDocDefaults.MatchString(updated) {
+			if loc := reDOCXStylesOpen.FindStringIndex(updated); loc != nil {
+				insert := `<w:docDefaults><w:rPrDefault><w:rPr>` + timesNewRomanRFonts + `</w:rPr></w:rPrDefault></w:docDefaults>`
+				updated = updated[:loc[1]] + insert + updated[loc[1]:]
+			}
+		} else if !reDOCXRPrDefault.MatchString(updated) {
+			updated = strings.Replace(updated, `<w:docDefaults>`, `<w:docDefaults><w:rPrDefault><w:rPr>`+timesNewRomanRFonts+`</w:rPr></w:rPrDefault>`, 1)
+		}
+		return updated
+	case strings.HasPrefix(partName, "word/") && strings.HasSuffix(partName, ".xml"):
+		return reDOCXRFontsTag.ReplaceAllString(content, timesNewRomanRFonts)
+	default:
+		return content
+	}
+}
+
+// prepareReadingDOCXWithTimesNewRoman tạo bản sao tạm của file DOCX với font hiển thị
+// chuẩn hóa sang Times New Roman để render bản đọc PDF mà không sửa file gốc.
+func prepareReadingDOCXWithTimesNewRoman(sourcePath string) (string, func(), error) {
+	zr, err := zip.OpenReader(sourcePath)
+	if err != nil {
+		return "", func() {}, err
+	}
+	defer zr.Close()
+
+	tmpFile, err := os.CreateTemp("", "kho-read-tnr-*.docx")
+	if err != nil {
+		return "", func() {}, err
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+
+	zw := zip.NewWriter(tmpFile)
+	for _, f := range zr.File {
+		w, createErr := zw.Create(f.Name)
+		if createErr != nil {
+			_ = zw.Close()
+			_ = tmpFile.Close()
+			cleanup()
+			return "", func() {}, createErr
+		}
+		rc, openErr := f.Open()
+		if openErr != nil {
+			_ = zw.Close()
+			_ = tmpFile.Close()
+			cleanup()
+			return "", func() {}, openErr
+		}
+
+		if strings.HasPrefix(f.Name, "word/") && strings.HasSuffix(f.Name, ".xml") {
+			rawBytes, readErr := io.ReadAll(io.LimitReader(rc, 32<<20))
+			_ = rc.Close()
+			if readErr != nil {
+				_ = zw.Close()
+				_ = tmpFile.Close()
+				cleanup()
+				return "", func() {}, readErr
+			}
+			normalized := normalizeDOCXFontsXML(f.Name, string(rawBytes))
+			if _, writeErr := io.WriteString(w, normalized); writeErr != nil {
+				_ = zw.Close()
+				_ = tmpFile.Close()
+				cleanup()
+				return "", func() {}, writeErr
+			}
+			continue
+		}
+
+		if _, copyErr := io.Copy(w, rc); copyErr != nil {
+			_ = rc.Close()
+			_ = zw.Close()
+			_ = tmpFile.Close()
+			cleanup()
+			return "", func() {}, copyErr
+		}
+		_ = rc.Close()
+	}
+
+	if err := zw.Close(); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
+		return "", func() {}, err
+	}
+	if err := tmpFile.Close(); err != nil {
+		cleanup()
+		return "", func() {}, err
+	}
+	return tmpPath, cleanup, nil
 }

@@ -22,9 +22,10 @@ import (
 )
 
 type editContentResponse struct {
-	Editable bool   `json:"editable"`
-	Mode     string `json:"mode"`
-	Content  string `json:"content"`
+	Editable   bool   `json:"editable"`
+	Mode       string `json:"mode"`
+	Content    string `json:"content"`
+	FontFamily string `json:"font_family,omitempty"`
 }
 
 func isPlainTextEditable(fileType string) bool {
@@ -88,15 +89,16 @@ func handleGetEditableContent(w http.ResponseWriter, r *http.Request, store Stor
 	}
 
 	// DOCX -> editable HTML
-	htmlContent, convErr := docxToEditableHTML(localPath)
+	htmlContent, fontFamily, convErr := docxToEditableHTML(localPath)
 	if convErr != nil {
 		writeJSONError(w, http.StatusInternalServerError, "không thể trích xuất nội dung DOCX để chỉnh sửa")
 		return
 	}
 	writeJSON(w, http.StatusOK, editContentResponse{
-		Editable: true,
-		Mode:     "html",
-		Content:  htmlContent,
+		Editable:   true,
+		Mode:       "html",
+		Content:    htmlContent,
+		FontFamily: fontFamily,
 	})
 }
 
@@ -180,38 +182,204 @@ func handleSaveDocumentContent(w http.ResponseWriter, r *http.Request, store Sto
 	writeJSON(w, http.StatusOK, updatedDoc)
 }
 
-// docxToEditableHTML đọc word/document.xml và chuyển thành HTML sạch để chỉnh sửa.
-func docxToEditableHTML(docxPath string) (string, error) {
+func readZipEntryBytes(zr *zip.Reader, name string, maxBytes int64) ([]byte, bool) {
+	for _, f := range zr.File {
+		if f.Name == name {
+			rc, err := f.Open()
+			if err != nil {
+				return nil, false
+			}
+			data, readErr := io.ReadAll(io.LimitReader(rc, maxBytes))
+			_ = rc.Close()
+			if readErr != nil {
+				return nil, false
+			}
+			return data, true
+		}
+	}
+	return nil, false
+}
+
+func sanitizeCSSFontName(name string) string {
+	var sb strings.Builder
+	for _, r := range strings.TrimSpace(name) {
+		if r == '\'' || r == '"' || r == ';' || r == '<' || r == '>' || r == '\\' {
+			continue
+		}
+		sb.WriteRune(r)
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+func resolveDOCXRFont(attrs []xml.Attr, themeMajor, themeMinor string) string {
+	var ascii, hAnsi, cs, asciiTheme, hAnsiTheme string
+	for _, a := range attrs {
+		switch a.Name.Local {
+		case "ascii":
+			ascii = strings.TrimSpace(a.Value)
+		case "hAnsi":
+			hAnsi = strings.TrimSpace(a.Value)
+		case "cs":
+			cs = strings.TrimSpace(a.Value)
+		case "asciiTheme":
+			asciiTheme = strings.TrimSpace(a.Value)
+		case "hAnsiTheme":
+			hAnsiTheme = strings.TrimSpace(a.Value)
+		}
+	}
+	for _, cand := range []string{hAnsi, ascii, cs} {
+		if cand != "" {
+			return sanitizeCSSFontName(cand)
+		}
+	}
+	for _, themeAttr := range []string{hAnsiTheme, asciiTheme} {
+		lower := strings.ToLower(themeAttr)
+		if strings.HasPrefix(lower, "major") && themeMajor != "" {
+			return themeMajor
+		}
+		if strings.HasPrefix(lower, "minor") && themeMinor != "" {
+			return themeMinor
+		}
+	}
+	return ""
+}
+
+func extractDOCXThemeFonts(zr *zip.Reader) (majorFont, minorFont string) {
+	themeXML, ok := readZipEntryBytes(zr, "word/theme/theme1.xml", 2<<20)
+	if !ok {
+		return "", ""
+	}
+	dec := xml.NewDecoder(bytes.NewReader(themeXML))
+	inMajor, inMinor := false, false
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch t.Name.Local {
+			case "majorFont":
+				inMajor = true
+			case "minorFont":
+				inMinor = true
+			case "latin":
+				for _, a := range t.Attr {
+					if a.Name.Local == "typeface" {
+						tf := sanitizeCSSFontName(a.Value)
+						if inMajor && majorFont == "" {
+							majorFont = tf
+						} else if inMinor && minorFont == "" {
+							minorFont = tf
+						}
+					}
+				}
+			}
+		case xml.EndElement:
+			switch t.Name.Local {
+			case "majorFont":
+				inMajor = false
+			case "minorFont":
+				inMinor = false
+			}
+		}
+	}
+	return majorFont, minorFont
+}
+
+func extractDOCXStylesFonts(zr *zip.Reader, themeMajor, themeMinor string) (defaultFont string, styleFonts map[string]string) {
+	styleFonts = make(map[string]string)
+	stylesXML, ok := readZipEntryBytes(zr, "word/styles.xml", 4<<20)
+	if !ok {
+		return themeMinor, styleFonts
+	}
+
+	dec := xml.NewDecoder(bytes.NewReader(stylesXML))
+	inDocDefaults := false
+	curStyleID := ""
+	curStyleDefault := false
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch t.Name.Local {
+			case "docDefaults":
+				inDocDefaults = true
+			case "style":
+				curStyleID = ""
+				curStyleDefault = false
+				isPara := false
+				for _, a := range t.Attr {
+					switch a.Name.Local {
+					case "type":
+						isPara = strings.EqualFold(a.Value, "paragraph")
+					case "styleId":
+						curStyleID = a.Value
+					case "default":
+						curStyleDefault = a.Value == "1" || strings.EqualFold(a.Value, "true")
+					}
+				}
+				if !isPara {
+					curStyleID = ""
+					curStyleDefault = false
+				}
+			case "rFonts":
+				font := resolveDOCXRFont(t.Attr, themeMajor, themeMinor)
+				if font != "" {
+					if inDocDefaults && defaultFont == "" {
+						defaultFont = font
+					}
+					if curStyleID != "" {
+						styleFonts[curStyleID] = font
+						if curStyleDefault || strings.EqualFold(curStyleID, "Normal") {
+							defaultFont = font
+						}
+					}
+				}
+			}
+		case xml.EndElement:
+			switch t.Name.Local {
+			case "docDefaults":
+				inDocDefaults = false
+			case "style":
+				curStyleID = ""
+				curStyleDefault = false
+			}
+		}
+	}
+	if defaultFont == "" {
+		defaultFont = themeMinor
+	}
+	return defaultFont, styleFonts
+}
+
+// docxToEditableHTML đọc word/document.xml và chuyển thành HTML sạch để chỉnh sửa,
+// đồng thời trích xuất kiểu chữ gốc của văn bản.
+func docxToEditableHTML(docxPath string) (string, string, error) {
 	zr, err := zip.OpenReader(docxPath)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer zr.Close()
 
-	var docXML []byte
-	for _, f := range zr.File {
-		if f.Name == "word/document.xml" {
-			rc, openErr := f.Open()
-			if openErr != nil {
-				return "", openErr
-			}
-			docXML, err = io.ReadAll(io.LimitReader(rc, 8<<20))
-			_ = rc.Close()
-			if err != nil {
-				return "", err
-			}
-			break
-		}
-	}
-	if len(docXML) == 0 {
-		return "<p></p>", nil
+	docXML, ok := readZipEntryBytes(&zr.Reader, "word/document.xml", 8<<20)
+	if !ok || len(docXML) == 0 {
+		return "<p></p>", "", nil
 	}
 
+	themeMajor, themeMinor := extractDOCXThemeFonts(&zr.Reader)
+	defaultFont, styleFonts := extractDOCXStylesFonts(&zr.Reader, themeMajor, themeMinor)
+
 	type docxParagraph struct {
-		tag   string
-		align string
-		isLi  bool
-		runs  strings.Builder
+		tag       string
+		styleID   string
+		align     string
+		isLi      bool
+		runs      strings.Builder
+		firstFont string
 	}
 
 	decoder := xml.NewDecoder(bytes.NewReader(docXML))
@@ -224,6 +392,9 @@ func docxToEditableHTML(docxPath string) (string, error) {
 	runBold := false
 	runItalic := false
 	runUnderline := false
+	runFont := ""
+	runSizeHalfPt := 0
+	firstDocFont := ""
 
 	flushList := func(out *strings.Builder, inList *bool) {
 		if *inList {
@@ -250,6 +421,7 @@ func docxToEditableHTML(docxPath string) (string, error) {
 				if cur != nil && inParaProps {
 					for _, a := range t.Attr {
 						if a.Name.Local == "val" {
+							cur.styleID = a.Value
 							v := strings.ToLower(a.Value)
 							switch {
 							case strings.Contains(v, "heading1") || v == "title" || v == "1":
@@ -287,10 +459,31 @@ func docxToEditableHTML(docxPath string) (string, error) {
 					runBold = false
 					runItalic = false
 					runUnderline = false
+					runFont = ""
+					runSizeHalfPt = 0
 				}
 			case "rPr":
 				if inRun {
 					inRunProps = true
+				}
+			case "rFonts":
+				if inRunProps {
+					if font := resolveDOCXRFont(t.Attr, themeMajor, themeMinor); font != "" {
+						runFont = font
+						if firstDocFont == "" {
+							firstDocFont = font
+						}
+					}
+				}
+			case "sz":
+				if inRunProps {
+					for _, a := range t.Attr {
+						if a.Name.Local == "val" {
+							if n, convErr := strconv.Atoi(strings.TrimSpace(a.Value)); convErr == nil && n > 0 {
+								runSizeHalfPt = n
+							}
+						}
+					}
 				}
 			case "b":
 				if inRunProps {
@@ -338,6 +531,14 @@ func docxToEditableHTML(docxPath string) (string, error) {
 		case xml.CharData:
 			if cur != nil && inText {
 				escaped := html.EscapeString(string(t))
+				effectiveFont := runFont
+				if effectiveFont == "" && cur.styleID != "" {
+					effectiveFont = styleFonts[cur.styleID]
+				}
+				if effectiveFont != "" && cur.firstFont == "" {
+					cur.firstFont = effectiveFont
+				}
+
 				if runBold {
 					escaped = "<strong>" + escaped + "</strong>"
 				}
@@ -346,6 +547,22 @@ func docxToEditableHTML(docxPath string) (string, error) {
 				}
 				if runUnderline {
 					escaped = "<u>" + escaped + "</u>"
+				}
+
+				var spanStyles []string
+				if effectiveFont != "" {
+					spanStyles = append(spanStyles, fmt.Sprintf("font-family:'%s',sans-serif", effectiveFont))
+				}
+				if runSizeHalfPt > 0 {
+					pt := float64(runSizeHalfPt) / 2.0
+					if pt == float64(int(pt)) {
+						spanStyles = append(spanStyles, fmt.Sprintf("font-size:%dpt", int(pt)))
+					} else {
+						spanStyles = append(spanStyles, fmt.Sprintf("font-size:%.1fpt", pt))
+					}
+				}
+				if len(spanStyles) > 0 {
+					escaped = `<span style="` + strings.Join(spanStyles, ";") + `">` + escaped + `</span>`
 				}
 				cur.runs.WriteString(escaped)
 			}
@@ -366,6 +583,10 @@ func docxToEditableHTML(docxPath string) (string, error) {
 				}
 			}
 		}
+	}
+
+	if defaultFont == "" {
+		defaultFont = firstDocFont
 	}
 
 	var out strings.Builder
@@ -400,9 +621,9 @@ func docxToEditableHTML(docxPath string) (string, error) {
 
 	res := out.String()
 	if strings.TrimSpace(res) == "" {
-		return "<p></p>", nil
+		return "<p></p>", defaultFont, nil
 	}
-	return res, nil
+	return res, defaultFont, nil
 }
 
 // htmlToDOCX chuyển HTML đã chỉnh sửa thành file .docx (ưu tiên LibreOffice, fallback thuần Go).

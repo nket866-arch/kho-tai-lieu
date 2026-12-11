@@ -6,6 +6,105 @@
     <title>Kho Tài Liệu</title>
   </head>
   <body>
+    <div
+      id="page-load-bar"
+      class="is-visible"
+      aria-hidden="true"
+      style="position:fixed;top:0;left:0;right:0;height:3.5px;z-index:9999;pointer-events:none;background:rgba(15,118,110,0.1);overflow:hidden;opacity:1;transition:opacity 0.28s ease;"
+    >
+      <div
+        class="page-load-bar__fill"
+        style="position:relative;height:100%;width:100%;transform-origin:left center;transform:scaleX(0.14);background:linear-gradient(90deg,#0f766e 0%,#14b8a6 60%,#2dd4bf 100%);box-shadow:0 0 10px rgba(20,184,166,0.55);transition:transform 0.32s cubic-bezier(0.22,1,0.36,1);"
+      ></div>
+    </div>
+    <script>
+      (function () {
+        var bar = document.getElementById('page-load-bar')
+        var fill = bar ? bar.querySelector('.page-load-bar__fill') : null
+        var progress = 0.14
+        var active = false
+        var timer = null
+        var hideTimer = null
+
+        function applyProgress(val) {
+          progress = Math.max(0, Math.min(1, val))
+          if (fill) {
+            fill.style.transform = 'scaleX(' + progress + ')'
+          }
+        }
+
+        function setVisible(visible) {
+          if (!bar) return
+          if (visible) {
+            bar.classList.add('is-visible')
+            bar.style.opacity = '1'
+          } else {
+            bar.classList.remove('is-visible')
+            bar.style.opacity = '0'
+          }
+        }
+
+        function stopTrickle() {
+          if (timer) {
+            clearInterval(timer)
+            timer = null
+          }
+        }
+
+        function startTrickle(initial) {
+          var targetInitial = typeof initial === 'number' ? initial : 0.15
+          if (hideTimer) {
+            clearTimeout(hideTimer)
+            hideTimer = null
+          }
+          if (active && timer) {
+            if (progress < targetInitial) {
+              applyProgress(targetInitial)
+            }
+            return
+          }
+          stopTrickle()
+          active = true
+          setVisible(true)
+          applyProgress(targetInitial)
+          timer = setInterval(function () {
+            if (progress < 0.88) {
+              var step = progress < 0.45 ? 0.06 : progress < 0.72 ? 0.028 : 0.01
+              applyProgress(Math.min(0.88, progress + step))
+            }
+          }, 220)
+        }
+
+        window.__khoPageLoader = {
+          start: function (initial) {
+            startTrickle(initial)
+          },
+          bump: function (minProgress) {
+            setVisible(true)
+            if (progress < minProgress) {
+              applyProgress(minProgress)
+            }
+          },
+          done: function () {
+            active = false
+            stopTrickle()
+            applyProgress(1)
+            hideTimer = setTimeout(function () {
+              setVisible(false)
+              setTimeout(function () {
+                if (bar && !bar.classList.contains('is-visible')) {
+                  applyProgress(0)
+                }
+              }, 300)
+            }, 220)
+          }
+        }
+
+        requestAnimationFrame(function () {
+          startTrickle(0.16)
+        })
+      })()
+    </script>
     <div id="app"></div>
     <script type="module" src="/src/main.js"></script>
   </body>

@@ -46,45 +46,125 @@ export function createNewWorkspaceId() {
   return setWorkspaceId(generateWorkspaceId())
 }
 
-async function requestJSON(url, options = {}) {
-  const response = await fetch(url, {
-    ...options,
-    headers: {
-      Accept: 'application/json',
-      'X-Workspace-ID': getWorkspaceId(),
-      ...(options.headers || {})
+const RETRYABLE_HTTP_STATUS = new Set([408, 429, 500, 502, 503, 504])
+const DEFAULT_REQUEST_TIMEOUT_MS = 25000
+
+function sleepWithSignal(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'))
+      return
     }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    function onAbort() {
+      clearTimeout(timer)
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
   })
+}
 
-  if (!response.ok) {
-    let message = `Lỗi máy chủ (${response.status})`
-    let code = ''
-    try {
-      const errBody = await response.json()
-      if (errBody && errBody.error) {
-        message = errBody.error
-      }
-      if (errBody && errBody.code) {
-        code = errBody.code
-      }
-    } catch {
-      // Giữ thông báo mặc định nếu phản hồi không phải JSON.
+async function requestJSON(url, options = {}) {
+  const {
+    retries,
+    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    onRetry,
+    ...fetchOptions
+  } = options
+  const method = (fetchOptions.method || 'GET').toUpperCase()
+  const maxRetries = typeof retries === 'number'
+    ? retries
+    : (method === 'GET' || method === 'HEAD' ? 2 : 0)
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (fetchOptions.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
     }
-    const err = new Error(message)
-    err.code = code
-    err.status = response.status
-    throw err
+
+    const attemptController = new AbortController()
+    const onOuterAbort = () => attemptController.abort(fetchOptions.signal.reason)
+    if (fetchOptions.signal) {
+      fetchOptions.signal.addEventListener('abort', onOuterAbort, { once: true })
+    }
+    const timeoutId = timeoutMs > 0
+      ? setTimeout(() => attemptController.abort('TIMEOUT'), timeoutMs)
+      : null
+
+    try {
+      const response = await fetch(url, {
+        ...fetchOptions,
+        signal: attemptController.signal,
+        headers: {
+          Accept: 'application/json',
+          'X-Workspace-ID': getWorkspaceId(),
+          ...(fetchOptions.headers || {})
+        }
+      })
+
+      if (!response.ok) {
+        let message = `Lỗi máy chủ (${response.status})`
+        let code = ''
+        try {
+          const errBody = await response.json()
+          if (errBody && errBody.error) {
+            message = errBody.error
+          }
+          if (errBody && errBody.code) {
+            code = errBody.code
+          }
+        } catch {
+          // Giữ thông báo mặc định nếu phản hồi không phải JSON.
+        }
+
+        if (RETRYABLE_HTTP_STATUS.has(response.status) && attempt < maxRetries) {
+          onRetry?.(attempt + 1, message)
+          await sleepWithSignal(1000 * (attempt + 1), fetchOptions.signal)
+          continue
+        }
+
+        const err = new Error(message)
+        err.code = code
+        err.status = response.status
+        throw err
+      }
+
+      return await response.json()
+    } catch (err) {
+      if (fetchOptions.signal?.aborted) {
+        throw err
+      }
+      const isTimeout = attemptController.signal.aborted && attemptController.signal.reason === 'TIMEOUT'
+      const normalizedErr = isTimeout
+        ? new Error('Hết thời gian chờ phản hồi từ máy chủ')
+        : err
+
+      const isTransientNetwork = isTimeout || err instanceof TypeError
+      if (isTransientNetwork && attempt < maxRetries) {
+        onRetry?.(attempt + 1, normalizedErr.message)
+        await sleepWithSignal(1000 * (attempt + 1), fetchOptions.signal)
+        continue
+      }
+      throw normalizedErr
+    } finally {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId)
+      }
+      if (fetchOptions.signal) {
+        fetchOptions.signal.removeEventListener('abort', onOuterAbort)
+      }
+    }
   }
-
-  return response.json()
 }
 
-export function fetchHealth() {
-  return requestJSON('/api/health')
+export function fetchHealth(options = {}) {
+  return requestJSON('/api/health', options)
 }
 
-export function fetchFolders() {
-  return requestJSON('/api/folders')
+export function fetchFolders(options = {}) {
+  return requestJSON('/api/folders', options)
 }
 
 export function createFolder(name, parentId = null) {
@@ -110,9 +190,9 @@ export function renameFolder(folderId, name) {
   })
 }
 
-export function fetchDocuments(folderId = null) {
+export function fetchDocuments(folderId = null, options = {}) {
   const query = folderId ? `?folder_id=${encodeURIComponent(folderId)}` : ''
-  return requestJSON(`/api/documents${query}`)
+  return requestJSON(`/api/documents${query}`, options)
 }
 
 export function searchDocuments(queryText, folderId = null, signal = undefined) {
@@ -152,6 +232,7 @@ export function uploadDocument(file, folderId = null, onProgress = null) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
     xhr.open('POST', '/api/documents')
+    xhr.timeout = 120000
     xhr.setRequestHeader('X-Workspace-ID', getWorkspaceId())
 
     xhr.upload.onprogress = (event) => {
@@ -178,6 +259,10 @@ export function uploadDocument(file, folderId = null, onProgress = null) {
 
     xhr.onerror = () => {
       reject(new Error('Mất kết nối tới máy chủ khi tải file lên'))
+    }
+
+    xhr.ontimeout = () => {
+      reject(new Error('Quá thời gian chờ khi tải file lên máy chủ'))
     }
 
     const formData = new FormData()

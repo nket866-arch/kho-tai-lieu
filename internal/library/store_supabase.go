@@ -7,12 +7,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+)
+
+const (
+	supabaseQueryTimeout   = 15 * time.Second
+	supabaseMaxAttempts    = 3
+	supabaseRetryBaseDelay = 450 * time.Millisecond
 )
 
 // SupabaseStore lưu metadata bằng Supabase PostgREST và file gốc trong Supabase Storage bucket.
@@ -28,12 +35,63 @@ func NewSupabaseStore(baseURL string, serviceKey string, bucket string, previews
 	if strings.TrimSpace(bucket) == "" {
 		bucket = "uploads"
 	}
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 25 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConns:          20,
+	}
 	return &SupabaseStore{
 		baseURL:     strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		serviceKey:  strings.TrimSpace(serviceKey),
 		bucket:      bucket,
 		previewsDir: previewsDir,
-		client:      &http.Client{Timeout: 60 * time.Second},
+		client: &http.Client{
+			Timeout:   90 * time.Second,
+			Transport: transport,
+		},
+	}
+}
+
+func isRetryableSupabaseStatus(status int) bool {
+	switch status {
+	case http.StatusRequestTimeout,
+		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func readSupabaseErrorSnippet(body io.Reader) string {
+	if body == nil {
+		return ""
+	}
+	data, err := io.ReadAll(io.LimitReader(body, 512))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+func waitRetryBackoff(ctx context.Context, attempt int) error {
+	delay := time.Duration(attempt) * supabaseRetryBaseDelay
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 
@@ -50,38 +108,115 @@ func (s *SupabaseStore) newRequest(ctx context.Context, method, path string, bod
 	return req, nil
 }
 
-func (s *SupabaseStore) Ping(ctx context.Context) error {
-	req, err := s.newRequest(ctx, http.MethodGet, "/rest/v1/folders?select=id&limit=1", nil, "")
-	if err != nil {
-		return err
+// doRequestWithRetry thực thi request với retry cho lỗi mạng hoặc 408/429/5xx tạm thời.
+func (s *SupabaseStore) doRequestWithRetry(
+	ctx context.Context,
+	perAttemptTimeout time.Duration,
+	maxAttempts int,
+	buildReq func(attemptCtx context.Context) (*http.Request, error),
+) (*http.Response, func(), error) {
+	if maxAttempts < 1 {
+		maxAttempts = 1
 	}
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return err
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			if err := waitRetryBackoff(ctx, attempt); err != nil {
+				return nil, func() {}, err
+			}
+		}
+
+		attemptCtx := ctx
+		cancel := func() {}
+		if perAttemptTimeout > 0 {
+			attemptCtx, cancel = context.WithTimeout(ctx, perAttemptTimeout)
+		}
+
+		req, err := buildReq(attemptCtx)
+		if err != nil {
+			cancel()
+			return nil, func() {}, err
+		}
+
+		resp, err := s.client.Do(req)
+		if err != nil {
+			cancel()
+			if ctx.Err() == nil && attempt+1 < maxAttempts {
+				continue
+			}
+			return nil, func() {}, err
+		}
+
+		if isRetryableSupabaseStatus(resp.StatusCode) && attempt+1 < maxAttempts {
+			_ = readSupabaseErrorSnippet(resp.Body)
+			_ = resp.Body.Close()
+			cancel()
+			continue
+		}
+
+		return resp, cancel, nil
 	}
-	defer resp.Body.Close()
+
+	return nil, func() {}, context.DeadlineExceeded
+}
+
+func (s *SupabaseStore) doJSONRequest(
+	ctx context.Context,
+	method string,
+	path string,
+	payload []byte,
+	headers map[string]string,
+	opName string,
+	out any,
+) error {
+	resp, cancel, err := s.doRequestWithRetry(ctx, supabaseQueryTimeout, supabaseMaxAttempts, func(attemptCtx context.Context) (*http.Request, error) {
+		var body io.Reader
+		contentType := ""
+		if payload != nil {
+			body = bytes.NewReader(payload)
+			contentType = "application/json"
+		}
+		req, reqErr := s.newRequest(attemptCtx, method, path, body, contentType)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		return req, nil
+	})
+	if err != nil {
+		return fmt.Errorf("%s: %w", opName, err)
+	}
+	defer func() {
+		_ = resp.Body.Close()
+		cancel()
+	}()
+
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("supabase ping status %d", resp.StatusCode)
+		snippet := readSupabaseErrorSnippet(resp.Body)
+		if snippet != "" {
+			return fmt.Errorf("%s status %d: %s", opName, resp.StatusCode, snippet)
+		}
+		return fmt.Errorf("%s status %d", opName, resp.StatusCode)
+	}
+
+	if out != nil {
+		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+			return fmt.Errorf("%s decode: %w", opName, err)
+		}
 	}
 	return nil
 }
 
+func (s *SupabaseStore) Ping(ctx context.Context) error {
+	return s.doJSONRequest(ctx, http.MethodGet, "/rest/v1/folders?select=id&limit=1", nil, nil, "supabase ping", nil)
+}
+
 func (s *SupabaseStore) ListFolders(ctx context.Context, workspaceID string) ([]Folder, error) {
 	path := "/rest/v1/folders?select=id,workspace_id,name,parent_id,created_at&workspace_id=eq." + url.QueryEscape(workspaceID) + "&order=name.asc,created_at.asc"
-	req, err := s.newRequest(ctx, http.MethodGet, path, nil, "")
-	if err != nil {
-		return nil, err
-	}
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("supabase list folders status %d", resp.StatusCode)
-	}
 	folders := make([]Folder, 0)
-	if err := json.NewDecoder(resp.Body).Decode(&folders); err != nil {
+	if err := s.doJSONRequest(ctx, http.MethodGet, path, nil, nil, "supabase list folders", &folders); err != nil {
 		return nil, err
 	}
 	return folders, nil
@@ -89,22 +224,10 @@ func (s *SupabaseStore) ListFolders(ctx context.Context, workspaceID string) ([]
 
 func (s *SupabaseStore) folderExists(ctx context.Context, workspaceID string, id string) (bool, error) {
 	path := "/rest/v1/folders?select=id&id=eq." + url.QueryEscape(id) + "&workspace_id=eq." + url.QueryEscape(workspaceID) + "&limit=1"
-	req, err := s.newRequest(ctx, http.MethodGet, path, nil, "")
-	if err != nil {
-		return false, err
-	}
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return false, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return false, fmt.Errorf("supabase check folder status %d", resp.StatusCode)
-	}
 	var items []struct {
 		ID string `json:"id"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&items); err != nil {
+	if err := s.doJSONRequest(ctx, http.MethodGet, path, nil, nil, "supabase check folder", &items); err != nil {
 		return false, err
 	}
 	return len(items) > 0, nil
@@ -144,18 +267,9 @@ func (s *SupabaseStore) CreateFolder(ctx context.Context, workspaceID string, na
 	}
 
 	payload, _ := json.Marshal(folder)
-	req, err := s.newRequest(ctx, http.MethodPost, "/rest/v1/folders", bytes.NewReader(payload), "application/json")
-	if err != nil {
+	headers := map[string]string{"Prefer": "return=representation"}
+	if err := s.doJSONRequest(ctx, http.MethodPost, "/rest/v1/folders", payload, headers, "supabase create folder", nil); err != nil {
 		return Folder{}, err
-	}
-	req.Header.Set("Prefer", "return=representation")
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return Folder{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return Folder{}, fmt.Errorf("supabase create folder status %d", resp.StatusCode)
 	}
 	return folder, nil
 }
@@ -172,21 +286,9 @@ func (s *SupabaseStore) RenameFolder(ctx context.Context, workspaceID string, id
 
 	payload, _ := json.Marshal(map[string]string{"name": trimmedName})
 	path := "/rest/v1/folders?id=eq." + url.QueryEscape(trimmedID) + "&workspace_id=eq." + url.QueryEscape(workspaceID)
-	req, err := s.newRequest(ctx, http.MethodPatch, path, bytes.NewReader(payload), "application/json")
-	if err != nil {
-		return Folder{}, err
-	}
-	req.Header.Set("Prefer", "return=representation")
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return Folder{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return Folder{}, fmt.Errorf("supabase rename folder status %d", resp.StatusCode)
-	}
+	headers := map[string]string{"Prefer": "return=representation"}
 	var updated []Folder
-	if err := json.NewDecoder(resp.Body).Decode(&updated); err != nil {
+	if err := s.doJSONRequest(ctx, http.MethodPatch, path, payload, headers, "supabase rename folder", &updated); err != nil {
 		return Folder{}, err
 	}
 	if len(updated) == 0 {
@@ -204,20 +306,8 @@ func (s *SupabaseStore) ListDocuments(ctx context.Context, workspaceID string, f
 			path += "&folder_id=eq." + url.QueryEscape(*folderID)
 		}
 	}
-	req, err := s.newRequest(ctx, http.MethodGet, path, nil, "")
-	if err != nil {
-		return nil, err
-	}
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("supabase list docs status %d", resp.StatusCode)
-	}
 	docs := make([]Document, 0)
-	if err := json.NewDecoder(resp.Body).Decode(&docs); err != nil {
+	if err := s.doJSONRequest(ctx, http.MethodGet, path, nil, nil, "supabase list docs", &docs); err != nil {
 		return nil, err
 	}
 	return docs, nil
@@ -225,20 +315,8 @@ func (s *SupabaseStore) ListDocuments(ctx context.Context, workspaceID string, f
 
 func (s *SupabaseStore) GetDocumentByID(ctx context.Context, workspaceID string, id string) (Document, error) {
 	path := "/rest/v1/documents?select=id,workspace_id,folder_id,display_name,storage_key,file_type,size_bytes,created_at&id=eq." + url.QueryEscape(id) + "&workspace_id=eq." + url.QueryEscape(workspaceID) + "&limit=1"
-	req, err := s.newRequest(ctx, http.MethodGet, path, nil, "")
-	if err != nil {
-		return Document{}, err
-	}
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return Document{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return Document{}, fmt.Errorf("supabase get doc status %d", resp.StatusCode)
-	}
 	var docs []Document
-	if err := json.NewDecoder(resp.Body).Decode(&docs); err != nil {
+	if err := s.doJSONRequest(ctx, http.MethodGet, path, nil, nil, "supabase get doc", &docs); err != nil {
 		return Document{}, err
 	}
 	if len(docs) == 0 {
@@ -262,21 +340,8 @@ func (s *SupabaseStore) SearchDocuments(ctx context.Context, workspaceID string,
 		}
 	}
 
-	req, err := s.newRequest(ctx, http.MethodGet, path, nil, "")
-	if err != nil {
-		return nil, err
-	}
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("supabase search docs status %d", resp.StatusCode)
-	}
-
 	docs := make([]Document, 0)
-	if err := json.NewDecoder(resp.Body).Decode(&docs); err != nil {
+	if err := s.doJSONRequest(ctx, http.MethodGet, path, nil, nil, "supabase search docs", &docs); err != nil {
 		return nil, err
 	}
 
@@ -309,14 +374,44 @@ func (s *SupabaseStore) SearchDocuments(ctx context.Context, workspaceID string,
 func (s *SupabaseStore) updateContentText(ctx context.Context, workspaceID string, id string, text string) {
 	payload, _ := json.Marshal(map[string]string{"content_text": text})
 	path := "/rest/v1/documents?id=eq." + url.QueryEscape(id) + "&workspace_id=eq." + url.QueryEscape(workspaceID)
-	req, err := s.newRequest(ctx, http.MethodPatch, path, bytes.NewReader(payload), "application/json")
+	_ = s.doJSONRequest(ctx, http.MethodPatch, path, payload, nil, "supabase update content_text", nil)
+}
+
+func (s *SupabaseStore) uploadStorageObject(ctx context.Context, storageKey string, fileType string, localFilePath string) error {
+	f, err := os.Open(localFilePath)
 	if err != nil {
-		return
+		return err
 	}
-	resp, err := s.client.Do(req)
-	if err == nil {
+	defer f.Close()
+
+	objectPath := fmt.Sprintf("/storage/v1/object/%s/%s", url.PathEscape(s.bucket), url.PathEscape(filepath.Base(storageKey)))
+	contentType := ContentTypeForFileType(fileType)
+	resp, cancel, err := s.doRequestWithRetry(ctx, 0, supabaseMaxAttempts, func(attemptCtx context.Context) (*http.Request, error) {
+		if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
+			return nil, seekErr
+		}
+		req, reqErr := s.newRequest(attemptCtx, http.MethodPost, objectPath, f, contentType)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("x-upsert", "true")
+		return req, nil
+	})
+	if err != nil {
+		return fmt.Errorf("supabase storage upload: %w", err)
+	}
+	defer func() {
 		_ = resp.Body.Close()
+		cancel()
+	}()
+	if resp.StatusCode >= 400 {
+		snippet := readSupabaseErrorSnippet(resp.Body)
+		if snippet != "" {
+			return fmt.Errorf("supabase storage upload status %d: %s", resp.StatusCode, snippet)
+		}
+		return fmt.Errorf("supabase storage upload status %d", resp.StatusCode)
 	}
+	return nil
 }
 
 func (s *SupabaseStore) CreateDocument(ctx context.Context, doc Document, localFilePath string) error {
@@ -334,45 +429,18 @@ func (s *SupabaseStore) CreateDocument(ctx context.Context, doc Document, localF
 		doc.ContentText = ExtractDocumentText(localFilePath, doc.FileType)
 	}
 
-	f, err := os.Open(localFilePath)
-	if err != nil {
-		return err
-	}
 	defer func() {
-		_ = f.Close()
 		_ = os.Remove(localFilePath)
 	}()
 
-	objectPath := fmt.Sprintf("/storage/v1/object/%s/%s", url.PathEscape(s.bucket), url.PathEscape(filepath.Base(doc.StorageKey)))
-	uploadReq, err := s.newRequest(ctx, http.MethodPost, objectPath, f, ContentTypeForFileType(doc.FileType))
-	if err != nil {
+	if err := s.uploadStorageObject(ctx, doc.StorageKey, doc.FileType, localFilePath); err != nil {
 		return err
-	}
-	uploadReq.Header.Set("x-upsert", "true")
-	uploadResp, err := s.client.Do(uploadReq)
-	if err != nil {
-		return err
-	}
-	_ = uploadResp.Body.Close()
-	if uploadResp.StatusCode >= 400 {
-		return fmt.Errorf("supabase storage upload status %d", uploadResp.StatusCode)
 	}
 
 	payload, _ := json.Marshal(doc)
-	metaReq, err := s.newRequest(ctx, http.MethodPost, "/rest/v1/documents", bytes.NewReader(payload), "application/json")
-	if err != nil {
+	if err := s.doJSONRequest(ctx, http.MethodPost, "/rest/v1/documents", payload, nil, "supabase insert doc", nil); err != nil {
 		s.deleteStorageObject(context.Background(), doc.StorageKey)
 		return err
-	}
-	metaResp, err := s.client.Do(metaReq)
-	if err != nil {
-		s.deleteStorageObject(context.Background(), doc.StorageKey)
-		return err
-	}
-	_ = metaResp.Body.Close()
-	if metaResp.StatusCode >= 400 {
-		s.deleteStorageObject(context.Background(), doc.StorageKey)
-		return fmt.Errorf("supabase insert doc status %d", metaResp.StatusCode)
 	}
 	return nil
 }
@@ -391,28 +459,12 @@ func (s *SupabaseStore) UpdateDocumentContent(ctx context.Context, workspaceID s
 		extracted = " "
 	}
 
-	f, err := os.Open(localFilePath)
-	if err != nil {
-		return Document{}, err
-	}
 	defer func() {
-		_ = f.Close()
 		_ = os.Remove(localFilePath)
 	}()
 
-	objectPath := fmt.Sprintf("/storage/v1/object/%s/%s", url.PathEscape(s.bucket), url.PathEscape(filepath.Base(doc.StorageKey)))
-	uploadReq, err := s.newRequest(ctx, http.MethodPost, objectPath, f, ContentTypeForFileType(doc.FileType))
-	if err != nil {
+	if err := s.uploadStorageObject(ctx, doc.StorageKey, doc.FileType, localFilePath); err != nil {
 		return Document{}, err
-	}
-	uploadReq.Header.Set("x-upsert", "true")
-	uploadResp, err := s.client.Do(uploadReq)
-	if err != nil {
-		return Document{}, err
-	}
-	_ = uploadResp.Body.Close()
-	if uploadResp.StatusCode >= 400 {
-		return Document{}, fmt.Errorf("supabase storage upload status %d", uploadResp.StatusCode)
 	}
 
 	payload, _ := json.Marshal(map[string]any{
@@ -420,17 +472,8 @@ func (s *SupabaseStore) UpdateDocumentContent(ctx context.Context, workspaceID s
 		"content_text": extracted,
 	})
 	patchPath := "/rest/v1/documents?id=eq." + url.QueryEscape(id) + "&workspace_id=eq." + url.QueryEscape(workspaceID)
-	patchReq, err := s.newRequest(ctx, http.MethodPatch, patchPath, bytes.NewReader(payload), "application/json")
-	if err != nil {
+	if err := s.doJSONRequest(ctx, http.MethodPatch, patchPath, payload, nil, "supabase metadata update", nil); err != nil {
 		return Document{}, err
-	}
-	patchResp, err := s.client.Do(patchReq)
-	if err != nil {
-		return Document{}, err
-	}
-	_ = patchResp.Body.Close()
-	if patchResp.StatusCode >= 400 {
-		return Document{}, fmt.Errorf("supabase metadata update status %d", patchResp.StatusCode)
 	}
 
 	doc.SizeBytes = info.Size()
@@ -450,21 +493,9 @@ func (s *SupabaseStore) RenameDocument(ctx context.Context, workspaceID string, 
 
 	payload, _ := json.Marshal(map[string]string{"display_name": trimmedName})
 	path := "/rest/v1/documents?id=eq." + url.QueryEscape(trimmedID) + "&workspace_id=eq." + url.QueryEscape(workspaceID)
-	req, err := s.newRequest(ctx, http.MethodPatch, path, bytes.NewReader(payload), "application/json")
-	if err != nil {
-		return Document{}, err
-	}
-	req.Header.Set("Prefer", "return=representation")
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return Document{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return Document{}, fmt.Errorf("supabase rename doc status %d", resp.StatusCode)
-	}
+	headers := map[string]string{"Prefer": "return=representation"}
 	var updated []Document
-	if err := json.NewDecoder(resp.Body).Decode(&updated); err != nil {
+	if err := s.doJSONRequest(ctx, http.MethodPatch, path, payload, headers, "supabase rename doc", &updated); err != nil {
 		return Document{}, err
 	}
 	if len(updated) == 0 {
@@ -480,17 +511,8 @@ func (s *SupabaseStore) DeleteDocument(ctx context.Context, workspaceID string, 
 	}
 
 	path := "/rest/v1/documents?id=eq." + url.QueryEscape(doc.ID) + "&workspace_id=eq." + url.QueryEscape(workspaceID)
-	req, err := s.newRequest(ctx, http.MethodDelete, path, nil, "")
-	if err != nil {
+	if err := s.doJSONRequest(ctx, http.MethodDelete, path, nil, nil, "supabase delete doc", nil); err != nil {
 		return err
-	}
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return err
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("supabase delete doc status %d", resp.StatusCode)
 	}
 
 	s.deleteStorageObject(ctx, doc.StorageKey)
@@ -507,19 +529,24 @@ func (s *SupabaseStore) DeleteDocument(ctx context.Context, workspaceID string, 
 
 func (s *SupabaseStore) OpenLocalFile(ctx context.Context, doc Document) (string, func(), error) {
 	objectPath := fmt.Sprintf("/storage/v1/object/%s/%s", url.PathEscape(s.bucket), url.PathEscape(filepath.Base(doc.StorageKey)))
-	req, err := s.newRequest(ctx, http.MethodGet, objectPath, nil, "")
+	resp, cancel, err := s.doRequestWithRetry(ctx, 0, supabaseMaxAttempts, func(attemptCtx context.Context) (*http.Request, error) {
+		return s.newRequest(attemptCtx, http.MethodGet, objectPath, nil, "")
+	})
 	if err != nil {
 		return "", func() {}, err
 	}
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return "", func() {}, err
-	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+		cancel()
+	}()
 	if resp.StatusCode == http.StatusNotFound {
 		return "", func() {}, os.ErrNotExist
 	}
 	if resp.StatusCode >= 400 {
+		snippet := readSupabaseErrorSnippet(resp.Body)
+		if snippet != "" {
+			return "", func() {}, fmt.Errorf("supabase download status %d: %s", resp.StatusCode, snippet)
+		}
 		return "", func() {}, fmt.Errorf("supabase download status %d", resp.StatusCode)
 	}
 
@@ -543,12 +570,5 @@ func (s *SupabaseStore) OpenLocalFile(ctx context.Context, doc Document) (string
 
 func (s *SupabaseStore) deleteStorageObject(ctx context.Context, storageKey string) {
 	objectPath := fmt.Sprintf("/storage/v1/object/%s/%s", url.PathEscape(s.bucket), url.PathEscape(filepath.Base(storageKey)))
-	req, err := s.newRequest(ctx, http.MethodDelete, objectPath, nil, "")
-	if err != nil {
-		return
-	}
-	resp, err := s.client.Do(req)
-	if err == nil {
-		_ = resp.Body.Close()
-	}
+	_ = s.doJSONRequest(ctx, http.MethodDelete, objectPath, nil, nil, "supabase delete storage object", nil)
 }

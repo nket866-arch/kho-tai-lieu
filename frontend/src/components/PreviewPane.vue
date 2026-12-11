@@ -90,9 +90,17 @@ const editLoading = ref(false)
 const savingEdit = ref(false)
 const editMode = ref('text') // 'text' | 'html'
 const editContent = ref('')
+const editFontFamily = ref('')
 const editError = ref('')
 const richEditorRef = ref(null)
 const previewRevision = ref(0)
+
+const richEditorStyle = computed(() => {
+  const font = (editFontFamily.value || '').trim()
+  if (!font) return {}
+  const safeFont = font.replace(/["'\\;]/g, '')
+  return safeFont ? { fontFamily: `'${safeFont}', sans-serif` } : {}
+})
 
 const editableTypes = new Set([
   'DOCX', 'TXT', 'MD', 'JSON', 'XML', 'CSV', 'TSV', 'LOG',
@@ -116,6 +124,7 @@ async function startEditing() {
     }
     editMode.value = res.mode || 'text'
     editContent.value = res.content || ''
+    editFontFamily.value = res.font_family || ''
     editing.value = true
     if (editMode.value === 'html') {
       await nextTick()
@@ -133,6 +142,7 @@ async function startEditing() {
 
 function cancelEditing() {
   editing.value = false
+  editFontFamily.value = ''
   editError.value = ''
 }
 
@@ -434,6 +444,7 @@ onBeforeUnmount(() => {
           <div
             ref="richEditorRef"
             class="rich-editor-surface"
+            :style="richEditorStyle"
             contenteditable="true"
             spellcheck="false"
           ></div>
@@ -567,8 +578,17 @@ onBeforeUnmount(() => {
             class="markdown-preview-box"
             v-html="safeMarkdownHtml"
           ></div>
-          <pre v-else-if="highlightQuery.trim()" class="text-preview-box" v-html="highlightedTextHtml"></pre>
-          <pre v-else class="text-preview-box">{{ preview.content }}</pre>
+          <pre
+            v-else-if="highlightQuery.trim()"
+            class="text-preview-box"
+            :class="{ 'is-prose-read': (document.file_type || '').toUpperCase() === 'TXT' }"
+            v-html="highlightedTextHtml"
+          ></pre>
+          <pre
+            v-else
+            class="text-preview-box"
+            :class="{ 'is-prose-read': (document.file_type || '').toUpperCase() === 'TXT' }"
+          >{{ preview.content }}</pre>
         </template>
 
         <!-- Image -->

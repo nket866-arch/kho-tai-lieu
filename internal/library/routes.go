@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -49,6 +50,7 @@ func NewRouterWithStore(store Store, previewsDir string, frontendDistDir string)
 
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		if err := store.Ping(r.Context()); err != nil {
+			log.Printf("GET /api/health thất bại: %v", err)
 			writeJSONError(w, http.StatusServiceUnavailable, "cơ sở dữ liệu chưa sẵn sàng")
 			return
 		}
@@ -62,6 +64,7 @@ func NewRouterWithStore(store Store, previewsDir string, frontendDistDir string)
 		ws := extractWorkspaceID(r)
 		folders, err := store.ListFolders(r.Context(), ws)
 		if err != nil {
+			log.Printf("GET /api/folders [%s] thất bại: %v", ws, err)
 			writeJSONError(w, http.StatusInternalServerError, "không thể đọc danh sách thư mục")
 			return
 		}
@@ -84,6 +87,7 @@ func NewRouterWithStore(store Store, previewsDir string, frontendDistDir string)
 			case errors.Is(err, ErrParentFolderNotFound):
 				writeJSONError(w, http.StatusBadRequest, err.Error())
 			default:
+				log.Printf("POST /api/folders [%s] thất bại: %v", ws, err)
 				writeJSONError(w, http.StatusInternalServerError, "không thể tạo thư mục")
 			}
 			return
@@ -127,6 +131,7 @@ func NewRouterWithStore(store Store, previewsDir string, frontendDistDir string)
 		}
 		docs, err := store.ListDocuments(r.Context(), ws, folderID)
 		if err != nil {
+			log.Printf("GET /api/documents [%s] thất bại: %v", ws, err)
 			writeJSONError(w, http.StatusInternalServerError, "không thể đọc danh sách tài liệu")
 			return
 		}
@@ -142,6 +147,7 @@ func NewRouterWithStore(store Store, previewsDir string, frontendDistDir string)
 		}
 		results, err := store.SearchDocuments(r.Context(), ws, q, folderID)
 		if err != nil {
+			log.Printf("GET /api/documents/search [%s] thất bại: %v", ws, err)
 			writeJSONError(w, http.StatusInternalServerError, "không thể tìm kiếm tài liệu")
 			return
 		}
@@ -413,6 +419,7 @@ func handleUploadDocument(w http.ResponseWriter, r *http.Request, store Store, w
 			writeJSONError(w, http.StatusBadRequest, "thư mục đích không tồn tại")
 			return
 		}
+		log.Printf("POST /api/documents [%s] lưu thất bại: %v", workspaceID, err)
 		writeJSONError(w, http.StatusInternalServerError, "không thể lưu thông tin tài liệu")
 		return
 	}

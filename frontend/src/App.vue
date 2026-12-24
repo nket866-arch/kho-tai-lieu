@@ -22,7 +22,13 @@ import SearchBar from './components/SearchBar.vue'
 import UploadPanel from './components/UploadPanel.vue'
 
 const healthStatus = ref('Đang kiểm tra kết nối...')
-const healthOk = ref(false)
+const healthState = ref('checking') // 'checking' | 'ok' | 'error'
+const healthOk = computed(() => healthState.value === 'ok')
+
+function markServerReady() {
+  healthState.value = 'ok'
+  healthStatus.value = 'Sẵn sàng'
+}
 
 const folders = ref([])
 const foldersLoading = ref(true)
@@ -294,16 +300,16 @@ const selectedDocFolderName = computed(() => {
 
 let initialLoadSeq = 0
 
-function startPageLoader(initial) {
-  window.__khoPageLoader?.start?.(initial)
+function startPageLoader(initial, message) {
+  window.__khoPageLoader?.start?.(initial, message)
 }
 
-function bumpPageLoader(minProgress) {
-  window.__khoPageLoader?.bump?.(minProgress)
+function bumpPageLoader(minProgress, message) {
+  window.__khoPageLoader?.bump?.(minProgress, message)
 }
 
-function donePageLoader() {
-  window.__khoPageLoader?.done?.()
+function donePageLoader(finalMessage) {
+  window.__khoPageLoader?.done?.(finalMessage)
 }
 
 async function loadFolders(seq = initialLoadSeq) {
@@ -313,11 +319,14 @@ async function loadFolders(seq = initialLoadSeq) {
     const data = await fetchFolders()
     if (seq === initialLoadSeq) {
       folders.value = data
+      markServerReady()
     }
+    return true
   } catch (err) {
     if (seq === initialLoadSeq) {
       foldersError.value = err.message
     }
+    return false
   } finally {
     if (seq === initialLoadSeq) {
       foldersLoading.value = false
@@ -327,42 +336,60 @@ async function loadFolders(seq = initialLoadSeq) {
 
 async function loadInitialData() {
   const seq = ++initialLoadSeq
-  startPageLoader(0.28)
-  healthOk.value = false
+  const maxWakeRetries = 5
+  startPageLoader(0.28, 'Đang kết nối máy chủ...')
+  healthState.value = 'checking'
   healthStatus.value = 'Đang kiểm tra kết nối...'
   foldersLoading.value = true
   documentsLoading.value = true
   foldersError.value = ''
   documentsError.value = ''
 
+  let healthErrMessage = ''
   try {
     const health = await fetchHealth({
-      retries: 3,
-      onRetry: () => {
+      lite: true,
+      retries: maxWakeRetries,
+      timeoutMs: 30000,
+      onRetry: (attempt) => {
         if (seq === initialLoadSeq) {
-          healthStatus.value = 'Đang đánh thức máy chủ / CSDL...'
-          bumpPageLoader(0.45)
+          const msg = `Đang đánh thức máy chủ... (${attempt}/${maxWakeRetries})`
+          healthState.value = 'checking'
+          healthStatus.value = msg
+          bumpPageLoader(Math.min(0.66, 0.36 + attempt * 0.06), msg)
         }
       }
     })
     if (seq !== initialLoadSeq) return
-    healthOk.value = health?.status === 'ok'
-    healthStatus.value = healthOk.value ? 'Sẵn sàng' : 'Chưa rõ'
+    if (health?.status === 'ok') {
+      markServerReady()
+    } else {
+      healthState.value = 'error'
+      healthStatus.value = 'Chưa rõ'
+    }
   } catch (err) {
     if (seq !== initialLoadSeq) return
-    healthOk.value = false
-    healthStatus.value = `Lỗi: ${err.message}`
+    healthErrMessage = err.message || 'Không thể kết nối máy chủ'
+    healthState.value = 'checking'
+    healthStatus.value = 'Đang tải dữ liệu...'
   }
 
-  bumpPageLoader(0.65)
+  bumpPageLoader(0.72, 'Đang tải danh sách tài liệu...')
   try {
-    await Promise.all([
+    const [foldersOk, docsOk] = await Promise.all([
       loadFolders(seq),
       loadDocuments(selectedFolderId.value, seq)
     ])
+    if (seq !== initialLoadSeq) return
+    if (foldersOk || docsOk) {
+      markServerReady()
+    } else if (healthErrMessage) {
+      healthState.value = 'error'
+      healthStatus.value = `Lỗi: ${healthErrMessage}`
+    }
   } finally {
     if (seq === initialLoadSeq) {
-      donePageLoader()
+      donePageLoader(healthOk.value ? 'Đã sẵn sàng' : 'Hoàn tất')
     }
   }
 }
@@ -374,14 +401,17 @@ async function loadDocuments(folderId, seq = initialLoadSeq) {
     const data = await fetchDocuments(folderId)
     if (seq === initialLoadSeq) {
       documents.value = data
+      markServerReady()
     }
+    return true
   } catch (err) {
-    if (seq !== initialLoadSeq) return
+    if (seq !== initialLoadSeq) return false
     documentsError.value = err.message
     if (err instanceof TypeError || /failed to fetch/i.test(err.message)) {
-      healthOk.value = false
+      healthState.value = 'error'
       healthStatus.value = 'Mất kết nối'
     }
+    return false
   } finally {
     if (seq === initialLoadSeq) {
       documentsLoading.value = false
@@ -398,12 +428,7 @@ async function handleSelectFolder(folderId) {
   deleteError.value = ''
   searchQuery.value = ''
   mobileSidebarOpen.value = false
-  startPageLoader(0.35)
-  try {
-    await loadDocuments(folderId)
-  } finally {
-    donePageLoader()
-  }
+  await loadDocuments(folderId)
 }
 
 function handleToggleCheck(docId) {
@@ -640,7 +665,15 @@ onMounted(() => {
           </div>
         </div>
 
-        <span class="status-pill" :class="{ ok: healthOk, err: !healthOk }" :title="healthStatus">
+        <span
+          class="status-pill"
+          :class="{
+            ok: healthState === 'ok',
+            warming: healthState === 'checking',
+            err: healthState === 'error'
+          }"
+          :title="healthStatus"
+        >
           <span class="status-dot"></span>
           {{ healthStatus }}
         </span>

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -83,8 +84,38 @@ func readSupabaseErrorSnippet(body io.Reader) string {
 	return strings.TrimSpace(string(data))
 }
 
-func waitRetryBackoff(ctx context.Context, attempt int) error {
-	delay := time.Duration(attempt) * supabaseRetryBaseDelay
+func parseRetryAfterHeader(raw string) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(raw); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		d := time.Duration(secs) * time.Second
+		if d > 10*time.Second {
+			return 10 * time.Second
+		}
+		return d
+	}
+	if ts, err := http.ParseTime(raw); err == nil {
+		d := time.Until(ts)
+		if d <= 0 {
+			return 0
+		}
+		if d > 10*time.Second {
+			return 10 * time.Second
+		}
+		return d
+	}
+	return 0
+}
+
+func waitRetryDelay(ctx context.Context, delay time.Duration) error {
+	if delay <= 0 {
+		return nil
+	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
@@ -93,6 +124,14 @@ func waitRetryBackoff(ctx context.Context, attempt int) error {
 	case <-timer.C:
 		return nil
 	}
+}
+
+func waitRetryBackoff(ctx context.Context, attempt int, retryAfter time.Duration) error {
+	delay := time.Duration(attempt) * supabaseRetryBaseDelay
+	if retryAfter > delay {
+		delay = retryAfter
+	}
+	return waitRetryDelay(ctx, delay)
 }
 
 func (s *SupabaseStore) newRequest(ctx context.Context, method, path string, body io.Reader, contentType string) (*http.Request, error) {
@@ -119,11 +158,13 @@ func (s *SupabaseStore) doRequestWithRetry(
 		maxAttempts = 1
 	}
 
+	var nextRetryAfter time.Duration
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
-			if err := waitRetryBackoff(ctx, attempt); err != nil {
+			if err := waitRetryBackoff(ctx, attempt, nextRetryAfter); err != nil {
 				return nil, func() {}, err
 			}
+			nextRetryAfter = 0
 		}
 
 		attemptCtx := ctx
@@ -148,6 +189,7 @@ func (s *SupabaseStore) doRequestWithRetry(
 		}
 
 		if isRetryableSupabaseStatus(resp.StatusCode) && attempt+1 < maxAttempts {
+			nextRetryAfter = parseRetryAfterHeader(resp.Header.Get("Retry-After"))
 			_ = readSupabaseErrorSnippet(resp.Body)
 			_ = resp.Body.Close()
 			cancel()

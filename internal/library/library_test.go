@@ -752,3 +752,49 @@ func TestDOCXReadingTimesNewRomanAndEditOriginalFont(t *testing.T) {
 		t.Fatalf("file gốc không được phép bị thay đổi khi tạo bản đọc")
 	}
 }
+
+func TestCORSAndLiteHealthEndpoint(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "cors.sqlite3")
+	db, err := OpenDB(dbPath)
+	if err != nil {
+		t.Fatalf("OpenDB thất bại: %v", err)
+	}
+	defer db.Close()
+
+	router := NewRouter(db, t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "missing-dist"))
+
+	// 1. Preflight OPTIONS trả về 204 cùng các header CORS cần thiết
+	optReq := httptest.NewRequest(http.MethodOptions, "/api/documents", nil)
+	optReq.Header.Set("Origin", "https://kho-tai-lieu-two.vercel.app")
+	optRec := httptest.NewRecorder()
+	router.ServeHTTP(optRec, optReq)
+	if optRec.Code != http.StatusNoContent {
+		t.Fatalf("kỳ vọng 204 cho OPTIONS preflight, nhận được %d", optRec.Code)
+	}
+	if got := optRec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Fatalf("kỳ vọng Access-Control-Allow-Origin=*, nhận được %q", got)
+	}
+	if !strings.Contains(optRec.Header().Get("Access-Control-Allow-Headers"), "X-Workspace-ID") {
+		t.Fatalf("thiếu X-Workspace-ID trong Access-Control-Allow-Headers: %q", optRec.Header().Get("Access-Control-Allow-Headers"))
+	}
+	if !strings.Contains(optRec.Header().Get("Access-Control-Expose-Headers"), "X-Converted-Filename") {
+		t.Fatalf("thiếu X-Converted-Filename trong Access-Control-Expose-Headers: %q", optRec.Header().Get("Access-Control-Expose-Headers"))
+	}
+
+	// 2. GET /api/health?lite=1 và HEAD /api/health trả 200 kể cả khi DB chưa sẵn sàng
+	_ = db.Close()
+
+	liteReq := httptest.NewRequest(http.MethodGet, "/api/health?lite=1", nil)
+	liteRec := httptest.NewRecorder()
+	router.ServeHTTP(liteRec, liteReq)
+	if liteRec.Code != http.StatusOK {
+		t.Fatalf("kỳ vọng 200 cho /api/health?lite=1, nhận được %d %s", liteRec.Code, liteRec.Body.String())
+	}
+
+	headReq := httptest.NewRequest(http.MethodHead, "/api/health", nil)
+	headRec := httptest.NewRecorder()
+	router.ServeHTTP(headRec, headReq)
+	if headRec.Code != http.StatusOK {
+		t.Fatalf("kỳ vọng 200 cho HEAD /api/health, nhận được %d", headRec.Code)
+	}
+}

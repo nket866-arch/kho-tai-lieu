@@ -1,6 +1,7 @@
 package library
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -48,8 +49,24 @@ func NewRouterWithStore(store Store, previewsDir string, frontendDistDir string)
 	mux := http.NewServeMux()
 	converter := NewOfficeConverter(previewsDir)
 
+	mux.HandleFunc("HEAD /api/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+	})
+
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
-		if err := store.Ping(r.Context()); err != nil {
+		w.Header().Set("Cache-Control", "no-store")
+		lite := strings.TrimSpace(r.URL.Query().Get("lite"))
+		if lite == "1" || strings.EqualFold(lite, "true") {
+			writeJSON(w, http.StatusOK, map[string]string{
+				"status": "ok",
+				"mode":   "lite",
+			})
+			return
+		}
+		pingCtx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+		defer cancel()
+		if err := store.Ping(pingCtx); err != nil {
 			log.Printf("GET /api/health thất bại: %v", err)
 			writeJSONError(w, http.StatusServiceUnavailable, "cơ sở dữ liệu chưa sẵn sàng")
 			return
@@ -284,7 +301,49 @@ func NewRouterWithStore(store Store, previewsDir string, frontendDistDir string)
 
 	mux.Handle("/", newFrontendHandler(frontendDistDir))
 
-	return mux
+	return withCORS(mux)
+}
+
+func resolveAllowedOrigin(requestOrigin string) string {
+	raw := strings.TrimSpace(os.Getenv("CORS_ALLOW_ORIGINS"))
+	if raw == "" || raw == "*" {
+		return "*"
+	}
+	if requestOrigin == "" {
+		return ""
+	}
+	for _, part := range strings.Split(raw, ",") {
+		allowed := strings.TrimSpace(part)
+		if allowed == "*" {
+			return "*"
+		}
+		if strings.EqualFold(allowed, requestOrigin) {
+			return requestOrigin
+		}
+	}
+	return ""
+}
+
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			if origin := resolveAllowedOrigin(strings.TrimSpace(r.Header.Get("Origin"))); origin != "" {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				if origin != "*" {
+					w.Header().Add("Vary", "Origin")
+				}
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, X-Workspace-ID")
+				w.Header().Set("Access-Control-Expose-Headers", "X-Converted-Filename, Content-Disposition")
+				w.Header().Set("Access-Control-Max-Age", "86400")
+			}
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 const maxUploadBytes = 100 << 20 // 100 MB

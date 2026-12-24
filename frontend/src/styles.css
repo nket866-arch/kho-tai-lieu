@@ -48,13 +48,13 @@ body {
   overflow: hidden;
 }
 
-/* Global top page-load bar */
-#page-load-bar .page-load-bar__fill::after {
+/* Global full-page loader */
+#page-load-overlay .page-load-fill::after {
   content: '';
   position: absolute;
   inset: 0;
   background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.55) 50%, transparent 100%);
-  animation: khoBarShimmer 1.15s infinite linear;
+  animation: khoBarShimmer 1.05s infinite linear;
 }
 
 @keyframes khoBarShimmer {
@@ -67,7 +67,7 @@ body {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  #page-load-bar .page-load-bar__fill::after {
+  #page-load-overlay .page-load-fill::after {
     animation: none;
   }
 }
@@ -220,6 +220,11 @@ body {
 .status-pill.ok {
   background-color: var(--teal-50);
   color: var(--teal-700);
+}
+
+.status-pill.warming {
+  background-color: #fef3c7;
+  color: #b45309;
 }
 
 .status-pill.err {

@@ -1,15 +1,42 @@
 const WORKSPACE_STORAGE_KEY = 'kho_workspace_id'
 const WORKSPACE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/
+const DEFAULT_REMOTE_API_BASE = 'https://kho-tai-lieu-shn2.onrender.com'
+
+function isLocalHost() {
+  const host = window.location.hostname
+  return host === '127.0.0.1' || host === 'localhost'
+}
+
+function resolveApiBaseUrl() {
+  const envBase = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '')
+  if (envBase) {
+    return envBase === 'same-origin' ? '' : envBase
+  }
+  if (typeof window === 'undefined') {
+    return ''
+  }
+  const host = window.location.hostname
+  if (isLocalHost() || host.endsWith('.onrender.com')) {
+    return ''
+  }
+  return DEFAULT_REMOTE_API_BASE
+}
+
+export function resolveApiUrl(path) {
+  if (!path || /^https?:\/\//i.test(path)) {
+    return path
+  }
+  const base = resolveApiBaseUrl()
+  if (!base) {
+    return path
+  }
+  return path.startsWith('/') ? `${base}${path}` : `${base}/${path}`
+}
 
 function generateWorkspaceId() {
   const bytes = new Uint8Array(8)
   crypto.getRandomValues(bytes)
   return 'kho-' + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
-}
-
-function isLocalHost() {
-  const host = window.location.hostname
-  return host === '127.0.0.1' || host === 'localhost'
 }
 
 export function getWorkspaceId() {
@@ -47,7 +74,31 @@ export function createNewWorkspaceId() {
 }
 
 const RETRYABLE_HTTP_STATUS = new Set([408, 429, 500, 502, 503, 504])
-const DEFAULT_REQUEST_TIMEOUT_MS = 25000
+const DEFAULT_REQUEST_TIMEOUT_MS = 30000
+const MAX_RETRY_DELAY_MS = 12000
+
+function parseRetryAfterMs(headerValue) {
+  if (!headerValue) return 0
+  const trimmed = headerValue.trim()
+  const secs = Number(trimmed)
+  if (Number.isFinite(secs) && secs > 0) {
+    return Math.min(secs * 1000, MAX_RETRY_DELAY_MS)
+  }
+  const dateMs = Date.parse(trimmed)
+  if (!Number.isNaN(dateMs)) {
+    const diff = dateMs - Date.now()
+    if (diff > 0) {
+      return Math.min(diff, MAX_RETRY_DELAY_MS)
+    }
+  }
+  return 0
+}
+
+function computeRetryDelayMs(attempt, retryAfterMs = 0) {
+  const base = Math.min(1800 * Math.pow(2, attempt), MAX_RETRY_DELAY_MS)
+  const jitter = Math.floor(Math.random() * 400)
+  return Math.max(base + jitter, retryAfterMs)
+}
 
 function sleepWithSignal(ms, signal) {
   return new Promise((resolve, reject) => {
@@ -94,7 +145,7 @@ async function requestJSON(url, options = {}) {
       : null
 
     try {
-      const response = await fetch(url, {
+      const response = await fetch(resolveApiUrl(url), {
         ...fetchOptions,
         signal: attemptController.signal,
         headers: {
@@ -105,7 +156,9 @@ async function requestJSON(url, options = {}) {
       })
 
       if (!response.ok) {
-        let message = `Lỗi máy chủ (${response.status})`
+        let message = response.status === 429
+          ? 'Máy chủ đang bận (429), vui lòng thử lại sau vài giây'
+          : `Lỗi máy chủ (${response.status})`
         let code = ''
         try {
           const errBody = await response.json()
@@ -120,8 +173,10 @@ async function requestJSON(url, options = {}) {
         }
 
         if (RETRYABLE_HTTP_STATUS.has(response.status) && attempt < maxRetries) {
-          onRetry?.(attempt + 1, message)
-          await sleepWithSignal(1000 * (attempt + 1), fetchOptions.signal)
+          const retryAfterMs = parseRetryAfterMs(response.headers.get('Retry-After'))
+          const delayMs = computeRetryDelayMs(attempt, retryAfterMs)
+          onRetry?.(attempt + 1, message, delayMs)
+          await sleepWithSignal(delayMs, fetchOptions.signal)
           continue
         }
 
@@ -143,8 +198,9 @@ async function requestJSON(url, options = {}) {
 
       const isTransientNetwork = isTimeout || err instanceof TypeError
       if (isTransientNetwork && attempt < maxRetries) {
-        onRetry?.(attempt + 1, normalizedErr.message)
-        await sleepWithSignal(1000 * (attempt + 1), fetchOptions.signal)
+        const delayMs = computeRetryDelayMs(attempt)
+        onRetry?.(attempt + 1, normalizedErr.message, delayMs)
+        await sleepWithSignal(delayMs, fetchOptions.signal)
         continue
       }
       throw normalizedErr
@@ -160,7 +216,8 @@ async function requestJSON(url, options = {}) {
 }
 
 export function fetchHealth(options = {}) {
-  return requestJSON('/api/health', options)
+  const { lite = false, ...rest } = options
+  return requestJSON(lite ? '/api/health?lite=1' : '/api/health', rest)
 }
 
 export function fetchFolders(options = {}) {
@@ -204,14 +261,21 @@ export function searchDocuments(queryText, folderId = null, signal = undefined) 
   return requestJSON(`/api/documents/search?${params.toString()}`, { signal })
 }
 
-export function fetchDocumentPreview(documentId, { sheet = '', query = '', signal } = {}) {
+export async function fetchDocumentPreview(documentId, { sheet = '', query = '', signal } = {}) {
   const params = new URLSearchParams()
   if (sheet) params.set('sheet', sheet)
   if (query && query.trim()) params.set('q', query.trim())
   const qs = params.toString()
-  return requestJSON(`/api/documents/${encodeURIComponent(documentId)}/preview${qs ? `?${qs}` : ''}`, {
+  const data = await requestJSON(`/api/documents/${encodeURIComponent(documentId)}/preview${qs ? `?${qs}` : ''}`, {
     signal
   })
+  if (data && typeof data.content_url === 'string' && data.content_url.startsWith('/')) {
+    return {
+      ...data,
+      content_url: resolveApiUrl(data.content_url)
+    }
+  }
+  return data
 }
 
 export function fetchEditableContent(documentId, { signal } = {}) {
@@ -231,7 +295,7 @@ export function saveDocumentContent(documentId, content) {
 export function uploadDocument(file, folderId = null, onProgress = null) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
-    xhr.open('POST', '/api/documents')
+    xhr.open('POST', resolveApiUrl('/api/documents'))
     xhr.timeout = 120000
     xhr.setRequestHeader('X-Workspace-ID', getWorkspaceId())
 
@@ -275,11 +339,11 @@ export function uploadDocument(file, folderId = null, onProgress = null) {
 }
 
 export function getDocumentContentUrl(documentId) {
-  return `/api/documents/${encodeURIComponent(documentId)}/content?kho=${encodeURIComponent(getWorkspaceId())}`
+  return resolveApiUrl(`/api/documents/${encodeURIComponent(documentId)}/content?kho=${encodeURIComponent(getWorkspaceId())}`)
 }
 
 export function getDocumentDownloadUrl(documentId) {
-  return `/api/documents/${encodeURIComponent(documentId)}/download?kho=${encodeURIComponent(getWorkspaceId())}`
+  return resolveApiUrl(`/api/documents/${encodeURIComponent(documentId)}/download?kho=${encodeURIComponent(getWorkspaceId())}`)
 }
 
 export function deleteDocument(documentId) {
@@ -321,7 +385,7 @@ export async function convertDocument({ file = null, documentId = '', target, sa
     formData.append('file', file)
   }
 
-  const response = await fetch('/api/convert', {
+  const response = await fetch(resolveApiUrl('/api/convert'), {
     method: 'POST',
     headers: {
       'X-Workspace-ID': getWorkspaceId()

@@ -1,6 +1,7 @@
 const WORKSPACE_STORAGE_KEY = 'kho_workspace_id'
 const WORKSPACE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/
 const DEFAULT_REMOTE_API_BASE = 'https://kho-tai-lieu-shn2.onrender.com'
+let useSameOriginFallback = false
 
 function isLocalHost() {
   const host = window.location.hostname
@@ -8,6 +9,9 @@ function isLocalHost() {
 }
 
 function resolveApiBaseUrl() {
+  if (useSameOriginFallback) {
+    return ''
+  }
   const envBase = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '')
   if (envBase) {
     return envBase === 'same-origin' ? '' : envBase
@@ -145,7 +149,7 @@ async function requestJSON(url, options = {}) {
       : null
 
     try {
-      const response = await fetch(resolveApiUrl(url), {
+      const requestInit = {
         ...fetchOptions,
         signal: attemptController.signal,
         headers: {
@@ -153,7 +157,25 @@ async function requestJSON(url, options = {}) {
           'X-Workspace-ID': getWorkspaceId(),
           ...(fetchOptions.headers || {})
         }
-      })
+      }
+      const targetUrl = resolveApiUrl(url)
+      const usingCrossOrigin = targetUrl !== url && url.startsWith('/')
+      let response
+      try {
+        response = await fetch(targetUrl, requestInit)
+      } catch (fetchErr) {
+        if (
+          usingCrossOrigin &&
+          !useSameOriginFallback &&
+          fetchErr instanceof TypeError &&
+          !attemptController.signal.aborted
+        ) {
+          response = await fetch(url, requestInit)
+          useSameOriginFallback = true
+        } else {
+          throw fetchErr
+        }
+      }
 
       if (!response.ok) {
         let message = response.status === 429
